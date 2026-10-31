@@ -789,6 +789,7 @@ defineExpose({
   scrollToLast,
   clearDrawings,
   saveDrawings,
+  activeTool,
 });
 </script>
 

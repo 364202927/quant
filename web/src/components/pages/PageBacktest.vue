@@ -551,6 +551,11 @@ async function startSim(): Promise<void> {
   }
 }
 
+// 点击K线时让输入框/周期下拉失焦, 快捷键才能恢复
+function blurActive(): void {
+  ;(document.activeElement as HTMLElement | null)?.blur()
+}
+
 function handlePrimaryAction(): void {
   if (simMode.value) {
     if (simStarted.value) {
@@ -594,7 +599,7 @@ function handleSimKey(event: KeyboardEvent): void {
       sim.close()
       return
     case 'Escape':
-      sim.undo()
+      if (!chartRef.value?.activeTool) sim.undo()
   }
 }
 
@@ -614,12 +619,12 @@ watch(chartPeriod, () => {
 })
 
 onActivated(() => {
-  window.addEventListener('keydown', handleSimKey)
+  window.addEventListener('keydown', handleSimKey, true)  // 捕获阶段先于绘图库取消工具, 才能判断 Esc 是否在绘图
 })
 
 onDeactivated(() => {
   stopPlayback()
-  window.removeEventListener('keydown', handleSimKey)
+  window.removeEventListener('keydown', handleSimKey, true)
 })
 
 onMounted(() => {
@@ -731,7 +736,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <LightweightChart ref="chartRef" v-model:period="chartPeriod" :data="chartData" :trade-records="chartTrades"
+      <LightweightChart ref="chartRef" @pointerdown.capture="blurActive" v-model:period="chartPeriod" :data="chartData" :trade-records="chartTrades"
         :auto-price-range="!simMode" :height="360" />
     </div>
 

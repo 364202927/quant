@@ -159,40 +159,48 @@ export function useSimBacktest(period: Ref<KlinePeriod>) {
     return true
   }
 
+  // 同向已有持仓时加仓(均价合并, 追加到同一条轨迹); 反向持仓中不开仓
   function open(dir: SimSide): void {
-    if (!started.value || position.value) return
+    const held = position.value
+    if (!started.value || (held && held.dir !== dir)) return
     const bar = lastBar.value
     if (!bar || !(bar.close > 0)) return
+    const time = lastRevealedTime()
+    const openedThisBar = records.value.some((record) =>
+      record.legs.some((l) => l.time === time && l.behavior === (record.dir === 'LONG' ? 'buy' : 'sell')),
+    )
+    if (openedThisBar) return  // 每根 5m K线只开 1 次仓, 避免同K线多笔冲突
     const percent = clampPercent(Number(bet.value) || 0)
-    const available = Math.max(equity.value, 0)
-    const margin = Math.min((available * percent) / 100, available)
+    const free = Math.max(equity.value - (held?.margin ?? 0), 0)
+    const margin = Math.min((Math.max(equity.value, 0) * percent) / 100, free)
     if (margin <= 0) return
     const leverage = Math.max(Math.floor(Number(lv.value) || 1), 1)
     const notional = margin * leverage
+    const heldQty = held?.qty ?? 0
+    const qty = heldQty + notional / bar.close
     const pos: SimPosition = {
       side: dir === 'LONG' ? 1 : -1,
       dir,
-      entry: bar.close,
-      qty: notional / bar.close,
-      margin,
+      entry: ((held?.entry ?? 0) * heldQty + notional) / qty,
+      qty,
+      margin: (held?.margin ?? 0) + margin,
       lv: leverage,
-      recordIndex: records.value.length,
+      recordIndex: held?.recordIndex ?? records.value.length,
+    }
+    const leg: SimLeg = {
+      behavior: dir === 'LONG' ? 'buy' : 'sell',
+      time,
+      lv: leverage,
+      position: percent,
     }
     snapshot.value = cloneSnapshot()
     cash.value -= notional * FEE_RATE
     position.value = pos
-    records.value = [
-      ...records.value,
-      {
-        dir,
-        legs: [{
-          behavior: dir === 'LONG' ? 'buy' : 'sell',
-          time: lastRevealedTime(),
-          lv: leverage,
-          position: percent,
-        }],
-      },
-    ]
+    records.value = held
+      ? records.value.map((record, index) =>
+          index === pos.recordIndex ? { ...record, legs: [...record.legs, leg] } : record,
+        )
+      : [...records.value, { dir, legs: [leg] }]
   }
 
   // 平仓同样按下注百分比: 100% 全平, 其余按比例减仓
