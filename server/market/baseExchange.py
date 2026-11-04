@@ -106,7 +106,7 @@ class baseExchange:
                     'symbol':symbol,
                     'step':market['precision']['amount'],
                     'priceStep': market['precision'].get('price'),
-                    'market': market['limits']['market'],
+                    'market': market['limits'].get('market'),
                     'amount': market['limits']['amount'],   #币个数
                     'price': market['limits']['price'],
                     'cost': market['limits']['cost']}
