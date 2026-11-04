@@ -1,5 +1,6 @@
 import asyncio
 import os
+import random
 import pandas as pd
 from server.core.engine import engine
 from server.utils import switchFn,evtConnect, rtWeb,evtFire,kEvt_Web,kEvt_Engine,log,pdData
@@ -22,7 +23,10 @@ eMsgId = {
 
 class msgHandler:
     "消息事件处理器"
-    
+
+    BACKTEST_TIMEOUT = 600  # 隔离回测最长等待秒数, 仅防策略回调异常导致的永久挂起
+    SAMPLE_BARS = 365 * 24 * 12  # 模拟回测随机截取约 1 年的 5m K线
+
     def __init__(self):
         self.__page = 0
         evtConnect(kEvt_Web, self)
@@ -66,12 +70,9 @@ class msgHandler:
             g_config.saveFile()
             #todo:是否重启服务器
             return
-        async def startBackTest():#开启回测: 执行完直接把结果放进本次响应,web据此渲染
-            checkId = msg[0][0].get('id')
-            taskName = msg[0][0].get('selectedTask')
-            if checkId == 1:
-                return await self._runBackTest(taskName)
-            return {}
+        async def startBackTest():#开启回测: id 0=数据隔离, 1=快速回测, 其他=模拟回测取数(symbol)
+            args = msg[0][0] if msg and msg[0] else {}
+            return await self._runBackTest(args.get('id'), args.get('selectedTask'))
         return switchFn({eMsgId['eWebInit']: initWeb,
                         eMsgId['ePage_k']: initMarketTrends,
                         eMsgId['ePage_cta']:initStartFile,
@@ -81,12 +82,48 @@ class msgHandler:
                         eMsgId['eStartBackTest']:startBackTest},
                         key=id)
     
-    async def _runBackTest(self, taskName: str) -> dict:
+    async def _runBackTest(self, id, taskName: str | None = None) -> dict:
         try:
-            return self.callTask(taskName, 'startStrategy')
+            if id == 1:  # 快速回测: 全量一次算完
+                return self.callTask(taskName, 'startStrategy')
+            if id == 0:  # 数据隔离: 定时器逐段揭示K线
+                evtFire(kEvt_Engine, taskName, 'beginTest')
+                await self._waitBackTest(taskName)
+                return self.callTask(taskName, 'getBacktestResult')
+            return await asyncio.to_thread(self._sampleKline, str(id))  # 模拟回测: id 即 symbol
         except Exception as e:
             log(f"[msgHandler] 回测启动失败: {e}")
             return {"error": str(e)}
+
+    # 模拟回测取数: 随机截取约 1 年 5m K线, 由前端按所选周期聚合回放
+    def _sampleKline(self, symbol: str) -> dict:
+        if not symbol or os.path.basename(symbol) != symbol or symbol not in self._marketCoins():
+            return {"error": f"未知symbol: {symbol}"}
+        data = pdData()
+        if not data.readFile(symbol, isFull=True):
+            return {"error": f"未找到K线数据: {symbol}"}
+        frame = data.raw()
+        if len(frame) > self.SAMPLE_BARS:
+            start = random.randint(0, len(frame) - self.SAMPLE_BARS)
+            frame = frame.iloc[start:start + self.SAMPLE_BARS]
+        columns = ['candle_begin_time', 'open', 'high', 'low', 'close', 'vol']
+        if 'funding_bps' in frame.columns:
+            columns.append('funding_bps')
+        frame = frame[columns]
+        return {"kLine": rtWeb({'kLine': frame})['kLine']}
+
+    # 隔离回放由定时器推进, 轮询到结束后再取结果; 上限避免策略回调异常导致请求永久挂起
+    async def _waitBackTest(self, taskName: str) -> None:
+        deadline = asyncio.get_running_loop().time() + self.BACKTEST_TIMEOUT
+        while True:
+            state = evtFire(kEvt_Engine, taskName, 'testState')
+            if not state:
+                raise RuntimeError(f"任务 {taskName} 不支持数据隔离回测")
+            if not state.get('testing'):
+                return
+            if asyncio.get_running_loop().time() > deadline:
+                raise TimeoutError(f"回测超时(>{self.BACKTEST_TIMEOUT}s)")
+            await asyncio.sleep(0.1)
 
     # 调用engine功能
     def callTask(self, taskName, fnName):

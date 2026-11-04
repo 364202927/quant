@@ -13,6 +13,7 @@ export interface CandlestickData {
   close: number
   volume?: number
   vwap?: number | null
+  fundingBps?: number | null
 }
 
 // 策略
@@ -55,11 +56,15 @@ export interface BacktestTrade {
   lv: number
   pos: number
   'position%': number
+  price?: number
+  profit?: number
+  stop?: number | null
 }
 
 export interface BacktestTradeRecord {
   type: 'contract' | 'spot' | 'stock' | string
   dir: 'SHORT' | 'LONG' | string
+  symbol?: string
   trades: BacktestTrade[]
 }
 
