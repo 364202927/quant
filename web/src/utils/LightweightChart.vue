@@ -14,8 +14,10 @@ import {
   CandlestickSeries,
   HistogramSeries,
   LineSeries,
+  LineStyle,
   type HistogramData,
   type IChartApi,
+  type IPriceLine,
   type ISeriesMarkersPluginApi,
   type ISeriesApi,
   type CandlestickData as LWCandlestickData,
@@ -27,6 +29,7 @@ import {
 import { DrawingManager } from "lightweight-charts-drawing";
 import type { DrawingKind, OHLC } from "lightweight-charts-drawing";
 import type { BacktestTradeRecord, CandlestickData } from "../types";
+import { DataPane } from "./chartPane";
 import {
   bucketStart,
   periodOptions,
@@ -43,6 +46,8 @@ interface Props {
   autosize?: boolean;
   fill?: boolean;
   autoPriceRange?: boolean;
+  upAlert?: number | null;
+  downAlert?: number | null;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -52,12 +57,16 @@ const props = withDefaults(defineProps<Props>(), {
   autosize: true,
   fill: false,
   autoPriceRange: true,
+  upAlert: null,
+  downAlert: null,
 });
 
 const emit = defineEmits<{
   crosshairMove: [param: { time: Time; price: number } | null];
   click: [param: { time: Time; price: number }];
   "update:period": [value: KlinePeriod];
+  "update:upAlert": [value: number];
+  "update:downAlert": [value: number];
 }>();
 
 const chartContainer = ref<HTMLDivElement | null>(null);
@@ -81,7 +90,15 @@ let chart: IChartApi | null = null;
 let candlestickSeries: ISeriesApi<"Candlestick"> | null = null;
 let volumeSeries: ISeriesApi<"Histogram"> | null = null;
 let vwapSeries: ISeriesApi<"Line"> | null = null;
+let fundingPane: DataPane<CandlestickData> | null = null;
 let tradeMarkers: ISeriesMarkersPluginApi<Time> | null = null;
+let upPriceLine: IPriceLine | null = null;
+let downPriceLine: IPriceLine | null = null;
+let alertDrag: { pointerId: number; side: "up" | "down" } | null = null;
+
+const ALERT_LINE_UP_COLOR = "#a855f7";
+const ALERT_LINE_DOWN_COLOR = "#c026d3";
+const ALERT_HIT_RADIUS = 6;
 
 // --- 绘图工具状态 ---
 let drawingManager: DrawingManager | null = null;
@@ -154,6 +171,100 @@ function schedulePriceClamp(): void {
   priceClampTimer = window.setTimeout(clampPriceScale, 60);
 }
 
+// --- 预警水平线: 输入框有值即画线, 拖动线更新触发价 ---
+function alertPriceOf(side: "up" | "down"): number | null {
+  const value = side === "up" ? props.upAlert : props.downAlert;
+  return isValidNumber(value) && value > 0 ? value : null;
+}
+
+function roundAlertPrice(value: number): number {
+  const abs = Math.abs(value);
+  const digits = abs >= 1000 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 6 : 8;
+  return Number(value.toFixed(digits));
+}
+
+function ensureAlertLine(
+  current: IPriceLine | null,
+  price: number | null,
+  title: string,
+  color: string,
+): IPriceLine | null {
+  if (!candlestickSeries) return current;
+  if (price === null) {
+    if (current) candlestickSeries.removePriceLine(current);
+    return null;
+  }
+  if (current) {
+    current.applyOptions({ price, color });
+    return current;
+  }
+  return candlestickSeries.createPriceLine({
+    price,
+    color,
+    lineWidth: 3,
+    lineStyle: LineStyle.Dashed,
+    axisLabelVisible: true,
+    title,
+  });
+}
+
+function syncAlertLines(): void {
+  upPriceLine = ensureAlertLine(
+    upPriceLine,
+    alertPriceOf("up"),
+    "上涨预警",
+    ALERT_LINE_UP_COLOR,
+  );
+  downPriceLine = ensureAlertLine(
+    downPriceLine,
+    alertPriceOf("down"),
+    "下跌预警",
+    ALERT_LINE_DOWN_COLOR,
+  );
+}
+
+function alertLineCoordinate(side: "up" | "down"): number | null {
+  const price = alertPriceOf(side);
+  if (price === null || !candlestickSeries) return null;
+  return candlestickSeries.priceToCoordinate(price);
+}
+
+function hitAlertLine(localY: number): "up" | "down" | null {
+  let bestSide: "up" | "down" | null = null;
+  let bestDistance = ALERT_HIT_RADIUS;
+  for (const side of ["up", "down"] as const) {
+    const y = alertLineCoordinate(side);
+    if (y === null) continue;
+    const distance = Math.abs(y - localY);
+    if (distance <= bestDistance) {
+      bestDistance = distance;
+      bestSide = side;
+    }
+  }
+  return bestSide;
+}
+
+function isInsidePlot(localX: number, localY: number, rect: DOMRect): boolean {
+  if (!chart) return false;
+  return (
+    localX >= 0 &&
+    localX < rect.width - chart.priceScale("right").width() &&
+    localY >= 0 &&
+    localY < rect.height - chart.timeScale().height()
+  );
+}
+
+function updateAlertCursor(event: PointerEvent, rect: DOMRect): void {
+  if (!chartContainer.value || activeTool.value) return;
+  const inside = isInsidePlot(
+    event.clientX - rect.left,
+    event.clientY - rect.top,
+    rect,
+  );
+  chartContainer.value.style.cursor =
+    inside && hitAlertLine(event.clientY - rect.top) ? "ns-resize" : "";
+}
+
 function volumeValue(bar: CandlestickData): number | null {
   const value = bar.volume;
   return isValidNumber(value) ? value : null;
@@ -183,16 +294,24 @@ function drawingBars(): OHLC[] {
   return drawingBarsCache;
 }
 
-function markerText(
-  index: number,
+function legActionText(dir: string, behavior: string): string {
+  if (dir === "LONG") return behavior === "buy" ? "开多" : "平多";
+  if (dir === "SHORT") return behavior === "sell" ? "开空" : "平空";
+  return behavior === "buy" ? "买" : "卖";
+}
+
+function markerNumber(value: number): string {
+  return String(Math.round(value * 100) / 100);
+}
+
+function markerOrderLine(
+  orderIndex: number,
   dir: string,
   behavior: string,
   lv: number,
   position: number,
 ): string {
-  const dirKey = dir ? dir.charAt(0).toLowerCase() : "";
-  const behaviorKey = behavior ? behavior.charAt(0).toLowerCase() : "";
-  return `(${index})${dirKey}${behaviorKey}_lv:${lv}_${position}%`;
+  return `${orderIndex}. ${legActionText(dir, behavior)} lv:${markerNumber(lv)} ${markerNumber(position)}%`;
 }
 
 function isTopTradeMarker(dir: string, behavior: string): boolean {
@@ -263,11 +382,6 @@ const infoItems = computed(() => {
   const volume = volumeValue(bar);
   if (volume !== null)
     items.push({ label: "VOL", value: formatIndicatorValue(volume) });
-  if (isValidNumber(bar.fundingBps))
-    items.push({
-      label: "FUND",
-      value: `${(bar.fundingBps / 100).toFixed(6)}%`,
-    });
   const vwap = vwapValue(bar);
   if (vwap !== null)
     items.push({ label: "VWAP", value: formatIndicatorValue(vwap) });
@@ -337,6 +451,58 @@ function updateIndicators(newData: CandlestickData[]): void {
     chart.removeSeries(vwapSeries);
     vwapSeries = null;
   }
+
+  updateFundingPane(newData);
+}
+
+// --- 资金费率面板 ---
+const FUNDING_UP_COLOR = "rgba(34, 197, 94, 0.55)";
+const FUNDING_DOWN_COLOR = "rgba(239, 68, 68, 0.55)";
+
+// 资金费率只在 1h 及以上周期显示, 更细的周期不建面板
+function fundingPeriodReady(): boolean {
+  const rank = (period: KlinePeriod) =>
+    periodOptions.findIndex((item) => item.value === period);
+  return rank(activePeriod.value) >= rank("1h");
+}
+
+function createFundingPane(instance: IChartApi): DataPane<CandlestickData> {
+  return new DataPane<CandlestickData>(instance, {
+    index: 1,
+    title: "资金费率",
+    format: (value: number) => `${(value / 100).toFixed(4)}%`,
+    sample: (bar) =>
+      isValidNumber(bar.fundingBps)
+        ? {
+          time: bar.time as Time,
+          value: bar.fundingBps,
+          color: bar.fundingBps >= 0 ? FUNDING_UP_COLOR : FUNDING_DOWN_COLOR,
+        }
+        : null,
+  });
+}
+
+// 数值跟随十字光标, 没有值的周期面板本身也不存在
+function fundingSuffix(): string {
+  const bar = hoveredBar.value ?? latestBar();
+  if (!bar || !fundingPeriodReady() || !isValidNumber(bar.fundingBps)) return "";
+  return `${(bar.fundingBps / 100).toFixed(4)}%`;
+}
+
+function syncFundingLabel(): void {
+  fundingPane?.setLabel(fundingSuffix());
+}
+
+function resizeFundingPane(): void {
+  const total = props.fill ? (chartContainer.value?.clientHeight ?? 0) : props.height;
+  fundingPane?.resize(total);
+}
+
+// 没有可画的资金费率(周期 <1h 或数据无该字段)时面板自动移除
+function updateFundingPane(newData: CandlestickData[]): void {
+  if (!fundingPane) return;
+  fundingPane.update(fundingPeriodReady() ? newData : []);
+  syncFundingLabel();
 }
 
 function displayIndexForRawPos(pos: number): number | null {
@@ -351,6 +517,39 @@ function displayIndexForRawPos(pos: number): number | null {
   );
 }
 
+interface MarkerGroup {
+  top: string[];
+  bottom: string[];
+}
+
+// 同一根显示K线上的订单归组: 顶部/底部各一行箭头, 订单文字逐行堆叠
+function collectMarkerGroups(
+  records: BacktestTradeRecord[],
+): Map<number, MarkerGroup> {
+  const groups = new Map<number, MarkerGroup>();
+  records.forEach((record) => {
+    record.trades?.forEach((trade) => {
+      const index = displayIndexForRawPos(trade.pos);
+      if (index === null) return;
+      const group = groups.get(index) ?? { top: [], bottom: [] };
+      const lines = isTopTradeMarker(record.dir, trade.behavior)
+        ? group.top
+        : group.bottom;
+      lines.push(
+        markerOrderLine(
+          lines.length + 1,
+          record.dir,
+          trade.behavior,
+          trade.lv,
+          trade["position%"],
+        ),
+      );
+      groups.set(index, group);
+    });
+  });
+  return groups;
+}
+
 function updateTradeMarkers(records: BacktestTradeRecord[]): void {
   if (!candlestickSeries) return;
   if (!tradeMarkers) {
@@ -358,32 +557,59 @@ function updateTradeMarkers(records: BacktestTradeRecord[]): void {
       zOrder: "top",
     });
   }
+  const groups = collectMarkerGroups(records);
   const markers: SeriesMarker<Time>[] = [];
-  records.forEach((record, recordIndex) => {
-    record.trades?.forEach((trade, tradeIndex) => {
-      const index = displayIndexForRawPos(trade.pos);
-      if (index === null) return;
-      const bar = displayData.value[index];
-      if (!bar) return;
-      const isTop = isTopTradeMarker(record.dir, trade.behavior);
-      const price = isTop ? bar.high + 80 : bar.low - 80;
+  displayData.value.forEach((bar, index) => {
+    const group = groups.get(index);
+    if (!group) return;
+    const time = bar.time as Time;
+    if (group.bottom.length) {
       markers.push({
-        id: `${recordIndex}-${tradeIndex}-${trade.pos}`,
-        time: bar.time as Time,
-        position: isTop ? "atPriceTop" : "atPriceBottom",
-        price,
-        shape: isTop ? "arrowDown" : "arrowUp",
+        id: `${index}-bottom`,
+        time,
+        position: "belowBar",
+        shape: "arrowUp",
         color: "#f59e0b",
-        text: markerText(
-          recordIndex + 1,
-          record.dir,
-          trade.behavior,
-          trade.lv,
-          trade["position%"],
-        ),
+        text: group.bottom[0],
         size: 1.2,
       });
-    });
+      group.bottom.slice(1).forEach((line, offset) => {
+        markers.push({
+          id: `${index}-bottom-${offset + 1}`,
+          time,
+          position: "belowBar",
+          shape: "circle",
+          color: "#f59e0b",
+          text: line,
+          size: 0,
+        });
+      });
+    }
+    if (group.top.length) {
+      // 顶部: 文字倒序堆叠后追加箭头, 视觉上箭头在上, 订单从 1 开始向下
+      group.top
+        .slice()
+        .reverse()
+        .forEach((line, offset) => {
+          markers.push({
+            id: `${index}-top-${offset}`,
+            time,
+            position: "aboveBar",
+            shape: "circle",
+            color: "#f59e0b",
+            text: line,
+            size: 0,
+          });
+        });
+      markers.push({
+        id: `${index}-top-arrow`,
+        time,
+        position: "aboveBar",
+        shape: "arrowDown",
+        color: "#f59e0b",
+        size: 1.2,
+      });
+    }
   });
   tradeMarkers.setMarkers(markers);
 }
@@ -538,6 +764,15 @@ function handlePointerDown(event: PointerEvent): void {
     return;
   }
 
+  // 拖动预警线优先于平移, 命中范围 6px
+  const alertSide = hitAlertLine(localY);
+  if (alertSide) {
+    alertDrag = { pointerId: event.pointerId, side: alertSide };
+    chartContainer.value.setPointerCapture(event.pointerId);
+    event.preventDefault();
+    return;
+  }
+
   dragState = {
     pointerId: event.pointerId,
     startX: localX,
@@ -556,8 +791,27 @@ function handlePointerDown(event: PointerEvent): void {
 
 function handlePointerMove(event: PointerEvent): void {
   if (!chart || !chartContainer.value) return;
-  if (!dragState || dragState.pointerId !== event.pointerId) return;
   const rect = chartContainer.value.getBoundingClientRect();
+
+  if (alertDrag && alertDrag.pointerId === event.pointerId) {
+    const plotHeight = rect.height - chart.timeScale().height();
+    const localY = Math.min(Math.max(event.clientY - rect.top, 0), plotHeight - 1);
+    const price = candlestickSeries?.coordinateToPrice(localY) ?? null;
+    if (isValidNumber(price) && price > 0) {
+      const value = roundAlertPrice(price);
+      const line = alertDrag.side === "up" ? upPriceLine : downPriceLine;
+      line?.applyOptions({ price: value });
+      if (alertDrag.side === "up") emit("update:upAlert", value);
+      else emit("update:downAlert", value);
+    }
+    event.preventDefault();
+    return;
+  }
+
+  if (!dragState || dragState.pointerId !== event.pointerId) {
+    updateAlertCursor(event, rect);
+    return;
+  }
   const currentX = event.clientX - rect.left;
 
   const logicalRange = dragState.startLogicalRange;
@@ -590,9 +844,20 @@ function handlePointerMove(event: PointerEvent): void {
 function handlePointerUp(event: PointerEvent): void {
   if (!chartContainer.value) return;
   schedulePriceClamp();
+  if (alertDrag && alertDrag.pointerId === event.pointerId) {
+    chartContainer.value.releasePointerCapture(event.pointerId);
+    alertDrag = null;
+    return;
+  }
   if (!dragState || dragState.pointerId !== event.pointerId) return;
   chartContainer.value.releasePointerCapture(event.pointerId);
   dragState = null;
+}
+
+// 拖完预警线后把光标从 ns-resize 恢复, 避免离开图表仍显示
+function handlePointerLeave(): void {
+  if (alertDrag || !chartContainer.value) return;
+  chartContainer.value.style.cursor = "";
 }
 
 // --- 初始化图表 ---
@@ -652,6 +917,8 @@ function initChart(): void {
     scaleMargins: { top: 0.1, bottom: 0.25 },
   });
 
+  fundingPane = createFundingPane(chart);
+
   // --- 初始化绘图管理器 ---
   if (candlestickSeries) {
     drawingManager = new DrawingManager(chart, candlestickSeries, {
@@ -670,14 +937,17 @@ function initChart(): void {
 
   // 恢复已保存的绘图（需在数据设置之后）
   restoreDrawings();
+  syncAlertLines();
 
   chart.subscribeCrosshairMove((param) => {
     if (!param.time || !param.point || !candlestickSeries) {
       hoveredBar.value = latestBar();
+      syncFundingLabel();
       emit("crosshairMove", null);
       return;
     }
     hoveredBar.value = resolveBarByTime(param.time);
+    syncFundingLabel();
     const price = candlestickSeries.coordinateToPrice(param.point.y) ?? 0;
     emit("crosshairMove", { time: param.time, price });
   });
@@ -696,6 +966,7 @@ function handleResize(): void {
       ? chartContainer.value.clientHeight
       : props.height;
     chart.resize(chartContainer.value.clientWidth, height, true);
+    resizeFundingPane();
   }
 }
 
@@ -741,12 +1012,18 @@ watch(
   },
 );
 
+watch(() => props.upAlert, syncAlertLines);
+watch(() => props.downAlert, syncAlertLines);
+// 外部拖拽调整高度时同步 canvas 尺寸
+watch(() => props.height, handleResize, { flush: "post" });
+
 onMounted(() => {
   initChart();
   chartContainer.value?.addEventListener("pointerdown", handlePointerDown);
   chartContainer.value?.addEventListener("pointermove", handlePointerMove);
   chartContainer.value?.addEventListener("pointerup", handlePointerUp);
   chartContainer.value?.addEventListener("pointercancel", handlePointerUp);
+  chartContainer.value?.addEventListener("pointerleave", handlePointerLeave);
   chartContainer.value?.addEventListener("wheel", schedulePriceClamp, {
     passive: true,
   });
@@ -763,7 +1040,9 @@ onUnmounted(() => {
   chartContainer.value?.removeEventListener("pointermove", handlePointerMove);
   chartContainer.value?.removeEventListener("pointerup", handlePointerUp);
   chartContainer.value?.removeEventListener("pointercancel", handlePointerUp);
+  chartContainer.value?.removeEventListener("pointerleave", handlePointerLeave);
   chartContainer.value?.removeEventListener("wheel", schedulePriceClamp);
+  alertDrag = null;
   window.removeEventListener("pointerup", schedulePriceClamp, true);
   window.removeEventListener("pointercancel", schedulePriceClamp, true);
   if (priceClampFrame) {
@@ -776,6 +1055,8 @@ onUnmounted(() => {
   }
   drawingManager?.destroy(); // 解绑管理器的 window 键盘监听与 series primitive
   drawingManager = null;
+  fundingPane?.destroy();
+  fundingPane = null;
   if (chart) {
     chart.remove();
     chart = null;

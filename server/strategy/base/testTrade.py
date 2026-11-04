@@ -79,11 +79,11 @@ class testTrade(baseTrade):
                 self._records.append({"time": int(self._index.get_indexer([settleTs])[0]), "symbol": pos["symbol"], "orderId": "", "positionSide": _DIR[pos["side"]], "type": self._type, "total": 0, "amount": pos["qty"], "average": price, "leverage": pos["lv"], "fee(BNB)": cost, "profit": -cost, "kind": "funding"})
 
     # ── 轨迹: 同向未平轨迹追加,已平则新开(多空各一条,天然支持对冲) ──
-    def _appendTraj(self, side, trade):
+    def _appendTraj(self, side, symbol, trade):
         trajId = self._openTraj.get(_DIR[side])
         if trajId is None:
             trajId = self._openTraj[_DIR[side]] = len(self._trajectories)
-            self._trajectories.append({"dir": _DIR[side], "type": self._type, "trades": [trade]})
+            self._trajectories.append({"dir": _DIR[side], "type": self._type, "symbol": symbol, "trades": [trade]})
             return
         self._trajectories[trajId]["trades"].append(trade)
 
@@ -108,7 +108,7 @@ class testTrade(baseTrade):
         pos["fee"] += fee
         pos["lv"] = lv
         self._orderId += 1
-        self._appendTraj(side, {"behavior": kBuy if side == 1 else kSell, "pos": idx, "lv": lv, "position%": round(margin / nav * 100, 6)})
+        self._appendTraj(side, symbol, {"behavior": kBuy if side == 1 else kSell, "pos": idx, "lv": lv, "position%": round(margin / nav * 100, 6), "price": px})
         self._records.append({"time": idx, "symbol": symbol, "orderId": self._orderId, "positionSide": _DIR[side], "type": self._type, "total": margin, "amount": qty, "average": px, "leverage": lv, "fee(BNB)": fee, "profit": 0, "kind": "open"})
         self.checkLiquidation(price, idx)
 
@@ -130,7 +130,7 @@ class testTrade(baseTrade):
         if full:
             pos["qty"] = 0.0
         self._orderId += 1
-        self._appendTraj(side, {"behavior": kSell if side == 1 else kBuy, "pos": idx, "lv": lv, "position%": 100 if full else round(frac * 100, 6)})
+        self._appendTraj(side, pos["symbol"], {"behavior": kSell if side == 1 else kBuy, "pos": idx, "lv": lv, "position%": 100 if full else round(frac * 100, 6), "price": px, "profit": gross - feeOpen - feeClose})
         # fee(BNB) 只记本笔成交手续费,profit 为含开仓手续费分摊的本笔已实现盈亏
         self._records.append({"time": idx, "symbol": pos["symbol"], "orderId": self._orderId, "positionSide": _DIR[side], "type": self._type, "total": margin, "amount": qty, "average": px, "leverage": lv, "fee(BNB)": feeClose, "profit": gross - feeOpen - feeClose, "kind": "close"})
         if not full:

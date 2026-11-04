@@ -13,6 +13,8 @@ const tradeRecords = ref<BacktestTradeRecord[]>([])
 const backtestSummary = ref<Record<string, unknown> | null>(null)
 const expandedRecords = ref<Set<number>>(new Set())
 const chartRef = ref<InstanceType<typeof LightweightChart> | null>(null)
+const chartHeight = ref(360)
+let chartResizeStart: { y: number; height: number } | null = null
 const activeTab = ref<'orders' | 'results'>('orders')
 const isRunning = ref(false)
 const isolateData = ref(true)
@@ -25,13 +27,30 @@ const sim = useSimBacktest(chartPeriod)
 const {
   symbol: simSymbol,
   principalModel: simPrincipal,
-  bet: simBet,
-  lv: simLv,
   started: simStarted,
   hasMore: simHasMore,
   displayBars: simDisplayBars,
   tradeRecords: simTradeRecords,
+  positionDir: simPositionDir,
 } = sim
+
+type OrderAction = 'LONG' | 'SHORT' | 'CLOSE'
+
+const orderDialog = ref<{ open: boolean; action: OrderAction }>({ open: false, action: 'LONG' })
+const orderBet = ref(10)
+const orderLv = ref(1)
+const orderStop = ref<number | ''>('')
+const orderBetInput = ref<HTMLInputElement | null>(null)
+const lastSimClose = computed(() => {
+  const bar = simDisplayBars.value[simDisplayBars.value.length - 1]
+  return bar ? bar.close : null
+})
+const orderPrice = computed(() => formatPrice(lastSimClose.value))
+
+const upAlert = ref<number | ''>('')
+const upAlertOn = ref(false)
+const downAlert = ref<number | ''>('')
+const downAlertOn = ref(false)
 
 const tabs = [
   { key: 'orders', label: '交易轨迹' },
@@ -142,10 +161,14 @@ type TradeTableRow = {
   recordIndex: number
   trade?: BacktestTrade
   sequence: string
+  symbol: string
   time: string
   duration: number | string
-  type: string
+  openPrice: string
+  closePrice: string
   direction: string
+  profit: string
+  profitTone: string
   count: number | string
   level: number | string
   position: number | string
@@ -301,17 +324,22 @@ function normalizeTradeRecords(records: unknown): BacktestTradeRecord[] {
     return [{
       type: String(item.type ?? ''),
       dir: String(item.dir ?? ''),
+      symbol: item.symbol ? String(item.symbol) : undefined,
       trades: item.trades.flatMap((trade) => {
         const pos = toNumber(trade.pos)
         const lv = toNumber(trade.lv)
         const position = toNumber(trade['position%'])
+        const price = toNumber(trade.price)
+        const profit = toNumber(trade.profit)
         if (trade.behavior !== 'buy' && trade.behavior !== 'sell') return []
         if (pos === null || lv === null || position === null) return []
         return [{
           behavior: trade.behavior,
           lv,
           pos,
-          'position%': position
+          'position%': position,
+          price: price ?? undefined,
+          profit: profit ?? undefined
         }]
       })
     }]
@@ -349,39 +377,125 @@ function durationBetweenTrades(current: BacktestTrade, next?: BacktestTrade): nu
   return Math.max(next.pos - current.pos, 0)
 }
 
+function coinLabel(symbol?: string): string {
+  if (!symbol) return '-'
+  const parts = symbol.split('_')
+  return (parts[parts.length - 1] || symbol).toUpperCase()
+}
+
+function tradePrice(trade: BacktestTrade): number | null {
+  const price = toNumber(trade.price)
+  if (price !== null) return price
+  return toNumber(chartData.value[trade.pos]?.close)
+}
+
+function average(values: number[]): number | null {
+  return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null
+}
+
+function formatPrice(value: number | null): string {
+  if (value === null) return '-'
+  const abs = Math.abs(value)
+  if (abs >= 1000) return value.toFixed(2)
+  if (abs >= 1) return value.toFixed(4)
+  return value.toFixed(6)
+}
+
+function formatAverage(value: number | null, digits = 2): string {
+  if (value === null) return '-'
+  return String(Number(value.toFixed(digits)))
+}
+
+function formatProfit(value: number | null): string {
+  if (value === null) return '-'
+  const abs = Math.abs(value)
+  const text = abs >= 1 ? value.toFixed(2) : value.toFixed(4)
+  return value > 0 ? `+${text}` : text
+}
+
+function profitTone(value: number | null): string {
+  if (value === null) return 'text-gray-400'
+  if (value > 0) return 'text-emerald-600'
+  if (value < 0) return 'text-rose-600'
+  return 'text-gray-500'
+}
+
+// 盈亏只取平仓腿: 开仓腿没有实现盈亏
+function closeProfit(record: BacktestTradeRecord): number | null {
+  const profits = record.trades
+    .filter((trade) => !isOpenLeg(record, trade))
+    .map((trade) => toNumber(trade.profit))
+    .filter((value): value is number => value !== null)
+  if (!profits.length) return null
+  return profits.reduce((sum, value) => sum + value, 0)
+}
+
+// 多头 buy 为开仓、sell 为平仓；空头相反
+function isOpenLeg(record: BacktestTradeRecord, trade: BacktestTrade): boolean {
+  if (record.dir === 'LONG') return trade.behavior === 'buy'
+  if (record.dir === 'SHORT') return trade.behavior === 'sell'
+  return trade.behavior === 'buy'
+}
+
+function averagePrices(record: BacktestTradeRecord, open: boolean): string {
+  const prices = record.trades
+    .filter((trade) => isOpenLeg(record, trade) === open)
+    .map(tradePrice)
+    .filter((value): value is number => value !== null)
+  return formatPrice(average(prices))
+}
+
 function buildParentRow(record: BacktestTradeRecord, recordIndex: number): TradeTableRow {
-  const trade = record.trades[0]
+  const first = record.trades[0]
+  const levels = record.trades.map((trade) => trade.lv)
+  // 仓位取开仓腿: 平仓腿的 position% 表示减仓比例, 混入平均会失真
+  const openPositions = record.trades
+    .filter((trade) => isOpenLeg(record, trade))
+    .map((trade) => trade['position%'])
+  const totalProfit = closeProfit(record)
   return {
     key: `record-${recordIndex}`,
     child: false,
     recordIndex,
-    trade,
+    trade: first,
     sequence: String(recordIndex + 1),
-    time: formatTimeByPos(trade?.pos ?? -1),
+    symbol: coinLabel(record.symbol),
+    time: formatTimeByPos(first?.pos ?? -1),
     duration: durationMinutes(record),
-    type: record.type,
-    direction: directionText(record, trade),
+    openPrice: averagePrices(record, true),
+    closePrice: averagePrices(record, false),
+    direction: record.dir || '-',
+    profit: formatProfit(totalProfit),
+    profitTone: profitTone(totalProfit),
     count: record.trades.length,
-    level: trade?.lv ?? '-',
-    position: trade?.['position%'] ?? '-'
+    level: formatAverage(average(levels)),
+    position: formatAverage(average(openPositions))
   }
 }
 
 function buildChildRow(record: BacktestTradeRecord, recordIndex: number, tradeIndex: number): TradeTableRow {
   const trade = record.trades[tradeIndex]!
+  const price = formatPrice(tradePrice(trade))
+  const open = isOpenLeg(record, trade)
+  const stop = toNumber(trade.stop)
+  const profit = open ? null : toNumber(trade.profit)
   return {
     key: `record-${recordIndex}-trade-${tradeIndex}`,
     child: true,
     recordIndex,
     trade,
     sequence: `${recordIndex + 1}.${tradeIndex + 1}`,
+    symbol: '-',
     time: formatTimeByPos(trade.pos),
-    duration: durationBetweenTrades(trade, record.trades[tradeIndex + 1]),
-    type: '-',
+    duration: '-',
+    openPrice: open ? price : '-',
+    closePrice: open ? (stop === null ? '-' : `止损:${formatPrice(stop)}`) : price,
     direction: directionText(record, trade),
+    profit: formatProfit(profit),
+    profitTone: profitTone(profit),
     count: '-',
-    level: trade.lv,
-    position: trade['position%']
+    level: formatAverage(trade.lv),
+    position: formatAverage(trade['position%'])
   }
 }
 
@@ -389,8 +503,8 @@ const tableRows = computed<TradeTableRow[]>(() => chartTrades.value.flatMap((rec
   const rows = [buildParentRow(record, recordIndex)]
   if (!expandedRecords.value.has(recordIndex)) return rows
 
-  record.trades.slice(1).forEach((_, offset) => {
-    rows.push(buildChildRow(record, recordIndex, offset + 1))
+  record.trades.forEach((_, tradeIndex) => {
+    rows.push(buildChildRow(record, recordIndex, tradeIndex))
   })
   return rows
 }))
@@ -437,6 +551,25 @@ async function focusSimLast(fitPrice = false): Promise<void> {
   chartRef.value?.scrollToLast(80, fitPrice)
 }
 
+// 拖动分隔条: 记录起点, 高度跟随指针并限制在可用区间
+function startChartResize(event: PointerEvent): void {
+  chartResizeStart = { y: event.clientY, height: chartHeight.value }
+  ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
+}
+
+function moveChartResize(event: PointerEvent): void {
+  if (!chartResizeStart) return
+  const next = chartResizeStart.height + event.clientY - chartResizeStart.y
+  const max = Math.max(window.innerHeight - 320, 240)
+  chartHeight.value = Math.min(Math.max(next, 160), max)
+}
+
+function endChartResize(event: PointerEvent): void {
+  if (!chartResizeStart) return
+  chartResizeStart = null
+  ;(event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId)
+}
+
 const playbackLabel = computed(() => {
   if (!simHasMore.value) return '已播完'
   return isPlaying.value ? '播放中' : '已暂停'
@@ -450,10 +583,13 @@ function stopPlayback(): void {
   isPlaying.value = false
 }
 
+// 播放节奏: 0.5s 推进一根当前周期 K 线
+const PLAY_INTERVAL_MS = 500
+
 function startPlayback(): void {
   if (!simStarted.value || !simHasMore.value || playTimer !== null) return
   isPlaying.value = true
-  playTimer = window.setInterval(tickPlayback, 1000)
+  playTimer = window.setInterval(tickPlayback, PLAY_INTERVAL_MS)
 }
 
 function tickPlayback(): void {
@@ -461,6 +597,7 @@ function tickPlayback(): void {
     stopPlayback()
     return
   }
+  checkAlerts()
   void focusSimLast()
 }
 
@@ -474,8 +611,102 @@ function togglePlayback(): void {
 }
 
 function handlePlaybackToggle(event: MouseEvent): void {
+  if (orderDialog.value.open) return
   togglePlayback()
   ;(event.currentTarget as HTMLElement | null)?.blur()
+}
+
+const orderTitle = computed(() => {
+  if (orderDialog.value.action === 'LONG') return '开多'
+  if (orderDialog.value.action === 'SHORT') return '开空'
+  return '平仓'
+})
+
+// 止损价校验: 多仓须低于当前价, 空仓须高于当前价, 留空表示不设止损
+function stopError(action: OrderAction, value: number | ''): string {
+  if (action === 'CLOSE' || value === '') return ''
+  const price = lastSimClose.value
+  const stop = Number(value)
+  if (!(stop > 0) || price === null) return '止损价无效'
+  if (action === 'LONG') return stop < price ? '' : '多仓止损需低于当前价'
+  return stop > price ? '' : '空仓止损需高于当前价'
+}
+
+const orderStopTip = computed(() => stopError(orderDialog.value.action, orderStop.value))
+
+const orderValid = computed(() => {
+  const percent = Number(orderBet.value)
+  if (!(percent > 0 && percent <= 100)) return false
+  if (orderDialog.value.action === 'CLOSE') return true
+  const leverage = Number(orderLv.value)
+  if (!(Number.isInteger(leverage) && leverage >= 1)) return false
+  return stopError(orderDialog.value.action, orderStop.value) === ''
+})
+
+function closeOrderDialog(): void {
+  if (!orderDialog.value.open) return
+  orderDialog.value = { ...orderDialog.value, open: false }
+  ;(document.activeElement as HTMLElement | null)?.blur()
+}
+
+// s/l/c: 先暂停, 再用二级框填写本次下注与杠杆
+function openOrderDialog(action: OrderAction): void {
+  if (!simStarted.value || isSimLoading.value) return
+  const held = simPositionDir.value
+  if (action === 'CLOSE' ? held === null : held !== null && held !== action) return
+  stopPlayback()
+  orderDialog.value = { open: true, action }
+  orderBet.value = action === 'CLOSE' ? 100 : 10
+  orderLv.value = 1
+  orderStop.value = ''
+  void nextTick(() => {
+    orderBetInput.value?.focus()
+    orderBetInput.value?.select()
+  })
+}
+
+function confirmOrder(): void {
+  if (!orderDialog.value.open || !orderValid.value) return
+  const percent = Number(orderBet.value)
+  const leverage = Math.floor(Number(orderLv.value))
+  const stop = orderStop.value === '' ? null : Number(orderStop.value)
+  if (orderDialog.value.action === 'LONG') sim.openLong(percent, leverage, stop)
+  else if (orderDialog.value.action === 'SHORT') sim.openShort(percent, leverage, stop)
+  else sim.close(percent)
+  closeOrderDialog()
+}
+
+function alertPrice(value: number | ''): number | null {
+  const num = Number(value)
+  return value !== '' && Number.isFinite(num) && num > 0 ? num : null
+}
+
+// 拖动图表上的预警线回写输入框
+function setUpAlert(value: number): void {
+  upAlert.value = value
+}
+
+function setDownAlert(value: number): void {
+  downAlert.value = value
+}
+
+// 当前周期命中后回退该周期最后一根, 再切 5m 重放; 5m 命中则暂停并取消该方向勾选
+function checkAlerts(): void {
+  const bar = simDisplayBars.value[simDisplayBars.value.length - 1]
+  if (!bar) return
+  const up = alertPrice(upAlert.value)
+  const down = alertPrice(downAlert.value)
+  const upHit = upAlertOn.value && up !== null && bar.high >= up
+  const downHit = downAlertOn.value && down !== null && bar.low <= down
+  if (!upHit && !downHit) return
+  if (chartPeriod.value !== '5m') {
+    sim.rewindLastBar()
+    chartPeriod.value = '5m'
+    return
+  }
+  stopPlayback()
+  if (upHit) upAlertOn.value = false
+  if (downHit) downAlertOn.value = false
 }
 
 async function runTaskBacktest(): Promise<void> {
@@ -520,13 +751,15 @@ function clearTaskBacktest(): void {
 async function startSim(): Promise<void> {
   const name = simSymbol.value.trim() || 'binance_swap_BTCUSDT'
   simSymbol.value = name
-  if (sim.principal.value <= 0 || sim.bet.value <= 0 || sim.bet.value > 100 || sim.lv.value < 1) {
-    errorMessage.value = '请检查本金 / 下注% / lv'
+  if (sim.principal.value <= 0) {
+    errorMessage.value = '请检查本金'
     return
   }
 
   isSimLoading.value = true
   errorMessage.value = ''
+  upAlertOn.value = false
+  downAlertOn.value = false
   ;(document.activeElement as HTMLElement | null)?.blur()
   try {
     const response = await postMessage(eMsg.eBacktest, { id: name })
@@ -560,6 +793,9 @@ function handlePrimaryAction(): void {
   if (simMode.value) {
     if (simStarted.value) {
       stopPlayback()
+      closeOrderDialog()
+      upAlertOn.value = false
+      downAlertOn.value = false
       sim.cancelTest()
       ;(document.activeElement as HTMLElement | null)?.blur()
       return
@@ -572,6 +808,23 @@ function handlePrimaryAction(): void {
 
 function handleSimKey(event: KeyboardEvent): void {
   if (!simMode.value || !simStarted.value || isSimLoading.value) return
+  // 二级框优先: 输入框聚焦时也要能 Enter 确认 / Esc 取消
+  if (orderDialog.value.open) {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      event.stopPropagation()
+      confirmOrder()
+      return
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeOrderDialog()
+      return
+    }
+    if (event.key === ' ') event.preventDefault()
+    return
+  }
   const target = event.target as HTMLElement | null
   if (
     target &&
@@ -588,15 +841,15 @@ function handleSimKey(event: KeyboardEvent): void {
       return
     case 'l':
     case 'L':
-      sim.openLong()
+      openOrderDialog('LONG')
       return
     case 's':
     case 'S':
-      sim.openShort()
+      openOrderDialog('SHORT')
       return
     case 'c':
     case 'C':
-      sim.close()
+      openOrderDialog('CLOSE')
       return
     case 'Escape':
       if (!chartRef.value?.activeTool) sim.undo()
@@ -605,9 +858,12 @@ function handleSimKey(event: KeyboardEvent): void {
 
 watch(selectedTask, (value, oldValue) => {
   stopPlayback()
+  closeOrderDialog()
   if (value === SIM_TASK) {
     clearTaskBacktest()
     sim.cancelTest()
+    upAlertOn.value = false
+    downAlertOn.value = false
     activeTab.value = 'orders'
     return
   }
@@ -624,6 +880,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   stopPlayback()
+  closeOrderDialog()
   window.removeEventListener('keydown', handleSimKey, true)
 })
 
@@ -640,7 +897,7 @@ onMounted(() => {
   <div class="page-body flex flex-col gap-3 overflow-hidden">
 
     <!-- K线图区域 -->
-    <div class="panel shrink-0 p-4">
+    <div class="panel relative shrink-0 p-4">
       <!-- 实例选择栏 -->
       <div class="flex flex-wrap items-center gap-3 mb-3">
         <span class="text-xs font-semibold text-ink-faint uppercase tracking-widest whitespace-nowrap">实例</span>
@@ -661,10 +918,36 @@ onMounted(() => {
           </svg>
         </div>
 
+        <!-- 模拟回测状态 -->
+        <button v-if="simMode && simStarted" type="button" @click="handlePlaybackToggle"
+          class="cursor-pointer rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors"
+          :class="isPlaying
+            ? 'border-emerald-200 bg-emerald-50 text-emerald-600'
+            : 'border-amber-200 bg-amber-50 text-amber-600'"
+          title="空格暂停/继续，每 0.5s 新增一根 K 线">
+          {{ playbackLabel }}
+        </button>
+
         <!-- 操作按钮组 -->
         <div class="ml-auto flex flex-wrap items-center justify-end gap-2">
-          <!-- 模拟回测参数 -->
-          <div class="flex flex-wrap items-center gap-1.5" :style="{ display: simMode ? 'flex' : 'none' }">
+          <template v-if="simMode">
+            <div class="flex items-center gap-1 text-[11px] font-medium text-ink-soft"
+              title="当前周期最高价达到该价→切到5m；5m再次达到→暂停并取消勾选">
+              <span>上涨</span>
+              <input v-model.number="upAlert" type="number" step="any" placeholder="价格"
+                class="w-24 rounded border border-paper-line bg-paper px-2 py-1 text-xs text-ink focus:outline-none focus:ring-1 focus:ring-indigo-400/40" />
+              <input v-model="upAlertOn" type="checkbox" title="启用上涨预警"
+                class="h-3.5 w-3.5 accent-emerald-600 cursor-pointer" />
+            </div>
+            <div class="flex items-center gap-1 text-[11px] font-medium text-ink-soft"
+              title="当前周期最低价达到该价→切到5m；5m再次达到→暂停并取消勾选">
+              <span>下跌</span>
+              <input v-model.number="downAlert" type="number" step="any" placeholder="价格"
+                class="w-24 rounded border border-paper-line bg-paper px-2 py-1 text-xs text-ink focus:outline-none focus:ring-1 focus:ring-indigo-400/40" />
+              <input v-model="downAlertOn" type="checkbox" title="启用下跌预警"
+                class="h-3.5 w-3.5 accent-rose-600 cursor-pointer" />
+            </div>
+            <!-- symbol / 本金 靠右紧贴开始回测 -->
             <label class="flex items-center gap-1 text-[11px] font-medium text-ink-soft">
               <span>symbol</span>
               <input v-model="simSymbol" :readonly="simStarted" type="text" placeholder="binance_swap_BTCUSDT"
@@ -675,26 +958,7 @@ onMounted(() => {
               <input v-model.number="simPrincipal" :readonly="simStarted" type="number" min="1" step="100"
                 class="w-20 rounded border border-paper-line bg-paper px-2 py-1 text-xs text-ink focus:outline-none focus:ring-1 focus:ring-indigo-400/40 read-only:bg-paper-deep/40" />
             </label>
-            <label class="flex items-center gap-1 text-[11px] font-medium text-ink-soft">
-              <span>下注%</span>
-              <input v-model.number="simBet" type="number" min="1" max="100" step="1"
-                title="开仓保证金占权益的百分比；平仓按该百分比减仓，100% 全平；手续费 0.05%/边"
-                class="w-16 rounded border border-paper-line bg-paper px-2 py-1 text-xs text-ink focus:outline-none focus:ring-1 focus:ring-indigo-400/40" />
-            </label>
-            <label class="flex items-center gap-1 text-[11px] font-medium text-ink-soft">
-              <span>lv</span>
-              <input v-model.number="simLv" type="number" min="1" step="1"
-                class="w-14 rounded border border-paper-line bg-paper px-2 py-1 text-xs text-ink focus:outline-none focus:ring-1 focus:ring-indigo-400/40" />
-            </label>
-            <button v-if="simStarted" type="button" @click="handlePlaybackToggle"
-              class="cursor-pointer rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors"
-              :class="isPlaying
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-600'
-                : 'border-amber-200 bg-amber-50 text-amber-600'"
-              title="空格暂停/继续，每秒新增一根 K 线">
-              {{ playbackLabel }}
-            </button>
-          </div>
+          </template>
 
           <!-- 数据隔离开关 -->
           <label class="mr-1 flex items-center gap-1.5 text-xs font-medium text-ink-soft select-none cursor-pointer"
@@ -737,7 +1001,58 @@ onMounted(() => {
       </div>
 
       <LightweightChart ref="chartRef" @pointerdown.capture="blurActive" v-model:period="chartPeriod" :data="chartData" :trade-records="chartTrades"
-        :auto-price-range="!simMode" :height="360" />
+        :auto-price-range="!simMode" :height="chartHeight"
+        :up-alert="simMode ? alertPrice(upAlert) : null"
+        :down-alert="simMode ? alertPrice(downAlert) : null"
+        @update:up-alert="setUpAlert" @update:down-alert="setDownAlert" />
+
+      <!-- 下单二级框: s/l/c 先暂停, 再确认下注与杠杆 -->
+      <div v-if="orderDialog.open"
+        class="absolute left-1/2 top-24 z-30 w-72 -translate-x-1/2 rounded-xl border border-paper-line bg-paper/95 p-3 shadow-xl backdrop-blur">
+        <div class="mb-2 flex items-center justify-between">
+          <span class="text-xs font-semibold text-ink">{{ orderTitle }}</span>
+          <span class="text-[11px] text-ink-faint">
+            当前价 <span class="ml-1 font-mono text-ink">{{ orderPrice }}</span>
+          </span>
+        </div>
+        <label class="mb-2 flex items-center gap-2 text-[11px] font-medium text-ink-soft">
+          <span class="w-12">下注%</span>
+          <input ref="orderBetInput" v-model.number="orderBet" type="number" min="1" max="100" step="1"
+            class="min-w-0 flex-1 rounded border border-paper-line bg-paper px-2 py-1 text-xs text-ink focus:outline-none focus:ring-1 focus:ring-indigo-400/40" />
+        </label>
+        <label v-if="orderDialog.action !== 'CLOSE'" class="mb-2 flex items-center gap-2 text-[11px] font-medium text-ink-soft">
+          <span class="w-12">lv</span>
+          <input v-model.number="orderLv" type="number" min="1" step="1"
+            class="min-w-0 flex-1 rounded border border-paper-line bg-paper px-2 py-1 text-xs text-ink focus:outline-none focus:ring-1 focus:ring-indigo-400/40" />
+        </label>
+        <p v-else class="mb-2 text-[11px] text-ink-faint">100% = 全部平仓</p>
+        <template v-if="orderDialog.action !== 'CLOSE'">
+          <label class="mb-2 flex items-center gap-2 text-[11px] font-medium text-ink-soft">
+            <span class="w-12">止损价</span>
+            <input v-model.number="orderStop" type="number" min="0" step="any" placeholder="可选"
+              class="min-w-0 flex-1 rounded border border-paper-line bg-paper px-2 py-1 text-xs text-ink focus:outline-none focus:ring-1 focus:ring-indigo-400/40" />
+          </label>
+          <p v-if="orderStopTip" class="-mt-1 mb-2 text-[11px] text-rose-600">{{ orderStopTip }}</p>
+        </template>
+        <div class="flex items-center justify-end gap-2">
+          <button type="button" @click="closeOrderDialog"
+            class="rounded-lg border border-paper-line bg-paper px-3 py-1 text-xs font-semibold text-ink-soft hover:bg-paper-deep">
+            取消
+          </button>
+          <button type="button" :disabled="!orderValid" @click="confirmOrder"
+            class="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50">
+            确认
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 拖拽分隔条: 上下调整 K 线图高度 -->
+    <div class="group relative z-10 -my-2 flex h-2 shrink-0 cursor-row-resize items-center justify-center select-none"
+      title="拖动调整 K 线图高度"
+      @pointerdown.prevent="startChartResize" @pointermove.prevent="moveChartResize"
+      @pointerup="endChartResize" @pointercancel="endChartResize">
+      <span class="h-0.5 w-full rounded-full bg-paper-line transition-colors group-hover:bg-indigo-400/70"></span>
     </div>
 
     <!-- 下单记录 / 回测结果 -->
@@ -762,54 +1077,48 @@ onMounted(() => {
 
         <!-- 下单记录 -->
         <template v-if="activeTab === 'orders'">
-          <table class="w-full min-w-[980px] table-fixed">
-            <colgroup>
-              <col class="w-[76px]" />
-              <col class="w-[176px]" />
-              <col class="w-[112px]" />
-              <col class="w-[96px]" />
-              <col class="w-[128px]" />
-              <col class="w-[88px]" />
-              <col class="w-[72px]" />
-              <col class="w-[88px]" />
-              <col class="w-[140px]" />
-            </colgroup>
+          <table class="w-full min-w-[1100px]">
             <thead class="bg-paper-deep/70 sticky top-0 z-10 backdrop-blur">
               <tr>
-                <th class="px-3 py-2.5 text-left text-xs font-semibold text-gray-400 uppercase tracking-wide">顺序</th>
-                <th class="px-3 py-2.5 text-left text-xs font-semibold text-gray-400 uppercase tracking-wide">时间</th>
-                <th class="px-3 py-2.5 text-left text-xs font-semibold text-gray-400 uppercase tracking-wide">持续时间(m)
-                </th>
-                <th class="px-3 py-2.5 text-left text-xs font-semibold text-gray-400 uppercase tracking-wide">类型</th>
-                <th class="px-3 py-2.5 text-left text-xs font-semibold text-gray-400 uppercase tracking-wide">方向</th>
-                <th class="px-3 py-2.5 text-right text-xs font-semibold text-gray-400 uppercase tracking-wide">交易次数</th>
-                <th class="px-3 py-2.5 text-right text-xs font-semibold text-gray-400 uppercase tracking-wide">杠杆</th>
-                <th class="px-3 py-2.5 text-right text-xs font-semibold text-gray-400 uppercase tracking-wide">仓位%</th>
-                <th class="px-3 py-2.5 text-right text-xs font-semibold text-gray-400 uppercase tracking-wide">操作</th>
+                <th class="px-3 py-2.5 text-center text-xs font-semibold text-gray-400 uppercase tracking-wide">顺序</th>
+                <th class="px-3 py-2.5 text-center text-xs font-semibold text-gray-400 uppercase tracking-wide">币种</th>
+                <th class="px-3 py-2.5 text-center text-xs font-semibold text-gray-400 uppercase tracking-wide">时间</th>
+                <th class="px-3 py-2.5 text-center text-xs font-semibold text-gray-400 uppercase tracking-wide">持续时间(m)</th>
+                <th class="px-3 py-2.5 text-center text-xs font-semibold text-gray-400 uppercase tracking-wide">开仓价</th>
+                <th class="px-3 py-2.5 text-center text-xs font-semibold text-gray-400 uppercase tracking-wide">平仓价</th>
+                <th class="px-3 py-2.5 text-center text-xs font-semibold text-gray-400 uppercase tracking-wide">方向</th>
+                <th class="px-3 py-2.5 text-center text-xs font-semibold text-gray-400 uppercase tracking-wide">盈亏</th>
+                <th class="px-3 py-2.5 text-center text-xs font-semibold text-gray-400 uppercase tracking-wide">交易次数</th>
+                <th class="px-3 py-2.5 text-center text-xs font-semibold text-gray-400 uppercase tracking-wide">杠杆</th>
+                <th class="px-3 py-2.5 text-center text-xs font-semibold text-gray-400 uppercase tracking-wide">仓位%</th>
+                <th class="px-3 py-2.5 text-center text-xs font-semibold text-gray-400 uppercase tracking-wide">操作</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-gray-50">
               <tr v-if="!chartTrades.length">
-                <td colspan="9" class="px-4 py-12 text-center text-sm text-gray-300">暂无交易轨迹</td>
+                <td colspan="12" class="px-4 py-12 text-center text-sm text-gray-300">暂无交易轨迹</td>
               </tr>
               <tr v-for="row in tableRows" :key="row.key"
                 :class="row.child ? 'bg-paper-deep/60' : 'hover:bg-gray-50 transition-colors duration-75'">
-                <td class="px-3 py-2.5 text-left text-xs font-mono whitespace-nowrap"
+                <td class="px-3 py-2.5 text-center text-xs font-mono whitespace-nowrap"
                   :class="row.child ? 'text-gray-400' : 'text-gray-600 font-medium'">
                   {{ row.sequence }}
                 </td>
-                <td class="px-3 py-2.5 text-left text-xs font-mono text-gray-500 truncate" :title="row.time">{{ row.time }}</td>
-                <td class="px-3 py-2.5 text-left text-xs font-mono text-gray-500 whitespace-nowrap">{{ row.duration }}</td>
-                <td class="px-3 py-2.5 text-left text-xs whitespace-nowrap"
-                  :class="row.child ? 'text-gray-500' : 'text-gray-700 font-medium'">
-                  {{ row.type }}
+                <td class="px-3 py-2.5 text-center text-xs whitespace-nowrap"
+                  :class="row.child ? 'text-gray-400' : 'text-gray-700 font-medium'">
+                  {{ row.symbol }}
                 </td>
-                <td class="px-3 py-2.5 text-left text-xs font-mono text-gray-600 whitespace-nowrap">{{ row.direction }}</td>
-                <td class="px-3 py-2.5 text-right text-xs font-mono text-gray-600 whitespace-nowrap">{{ row.count }}</td>
-                <td class="px-3 py-2.5 text-right text-xs font-mono text-gray-500 whitespace-nowrap">{{ row.level }}</td>
-                <td class="px-3 py-2.5 text-right text-xs font-mono text-gray-500 whitespace-nowrap">{{ row.position }}</td>
-                <td class="px-3 py-2.5 text-right">
-                  <div v-if="!row.child" class="flex items-center justify-end gap-2">
+                <td class="px-3 py-2.5 text-center text-xs font-mono text-gray-500 whitespace-nowrap" :title="row.time">{{ row.time }}</td>
+                <td class="px-3 py-2.5 text-center text-xs font-mono text-gray-500 whitespace-nowrap">{{ row.duration }}</td>
+                <td class="px-3 py-2.5 text-center text-xs font-mono text-gray-600 whitespace-nowrap">{{ row.openPrice }}</td>
+                <td class="px-3 py-2.5 text-center text-xs font-mono text-gray-600 whitespace-nowrap">{{ row.closePrice }}</td>
+                <td class="px-3 py-2.5 text-center text-xs font-mono text-gray-600 whitespace-nowrap">{{ row.direction }}</td>
+                <td class="px-3 py-2.5 text-center text-xs font-mono whitespace-nowrap" :class="row.profitTone">{{ row.profit }}</td>
+                <td class="px-3 py-2.5 text-center text-xs font-mono text-gray-600 whitespace-nowrap">{{ row.count }}</td>
+                <td class="px-3 py-2.5 text-center text-xs font-mono text-gray-500 whitespace-nowrap">{{ row.level }}</td>
+                <td class="px-3 py-2.5 text-center text-xs font-mono text-gray-500 whitespace-nowrap">{{ row.position }}</td>
+                <td class="px-3 py-2.5 text-center">
+                  <div v-if="!row.child" class="flex items-center justify-center gap-2">
                     <button
                       class="px-2.5 py-1 rounded-md text-xs font-semibold text-indigo-600 bg-indigo-50 hover:bg-indigo-100"
                       @click="focusTrade(row.trade?.pos ?? 0)">

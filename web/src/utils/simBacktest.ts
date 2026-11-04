@@ -15,6 +15,9 @@ interface SimLeg {
   time: number
   lv: number
   position: number
+  price: number
+  profit?: number
+  stop?: number | null
 }
 
 interface SimRecord {
@@ -28,7 +31,9 @@ interface SimPosition {
   entry: number
   qty: number
   margin: number
+  fee: number
   lv: number
+  stop: number | null
   recordIndex: number
 }
 
@@ -42,7 +47,7 @@ function clampPercent(value: number): number {
   return Math.min(Math.max(value, 0), 100)
 }
 
-const INITIAL_REVEAL_SECONDS = 30 * 24 * 60 * 60  // 回测从 1 个月开始
+const INITIAL_REVEAL_SECONDS = 60 * 24 * 60 * 60  // 回测从 2 个月开始
 const FEE_RATE = 0.0005  // 简单手续费: 0.05%/边
 const QTY_EPS = 1e-8
 
@@ -50,8 +55,6 @@ const QTY_EPS = 1e-8
 export function useSimBacktest(period: Ref<KlinePeriod>) {
   const symbol = ref('binance_swap_BTCUSDT')
   const principal = ref(1000)
-  const bet = ref(10)
-  const lv = ref(1)
 
   const started = ref(false)
   const rawBars = shallowRef<CandlestickData[]>([])
@@ -75,6 +78,7 @@ export function useSimBacktest(period: Ref<KlinePeriod>) {
     if (!bar || !pos) return cash.value
     return cash.value + (bar.close - pos.entry) * pos.qty * pos.side
   })
+  const positionDir = computed<SimSide | null>(() => position.value?.dir ?? null)
 
   const principalModel = computed<number>({
     get: () => (started.value ? Number(equity.value.toFixed(2)) : principal.value),
@@ -100,10 +104,13 @@ export function useSimBacktest(period: Ref<KlinePeriod>) {
           lv: leg.lv,
           pos,
           'position%': leg.position,
+          price: leg.price,
+          profit: leg.profit,
+          stop: leg.stop,
         }]
       })
       if (!trades.length) return []
-      return [{ type: 'contract', dir: record.dir, trades }]
+      return [{ type: 'contract', dir: record.dir, symbol: symbol.value, trades }]
     })
   })
 
@@ -156,11 +163,35 @@ export function useSimBacktest(period: Ref<KlinePeriod>) {
     const next = lowerBoundTime(rawBars.value, boundary)
     if (next <= revealed.value) return false
     revealed.value = next
+    checkStop()
     return true
   }
 
+  // 止损: 多仓看 low, 空仓看 high; 跳空穿过止损价时按更差的今开成交
+  function checkStop(): void {
+    const pos = position.value
+    const bar = lastBar.value
+    if (!pos || pos.stop === null || !bar) return
+    const hit = pos.side === 1 ? bar.low <= pos.stop : bar.high >= pos.stop
+    if (!hit) return
+    const fill = pos.side === 1 ? Math.min(pos.stop, bar.open) : Math.max(pos.stop, bar.open)
+    closeAt(100, fill)
+  }
+
+  // 预警切周期前回退当前周期最后一根 K 线: 让 5m 从触发前开始重放, 不跳过上涨/下跌那几根
+  function rewindLastBar(): void {
+    const bars = displayBars.value
+    const last = bars[bars.length - 1]
+    const seconds = last ? barTimeSeconds(last.time) : null
+    if (seconds === null) return
+    revealed.value = lowerBoundTime(
+      rawBars.value,
+      bucketStart(seconds, period.value),
+    )
+  }
+
   // 同向已有持仓时加仓(均价合并, 追加到同一条轨迹); 反向持仓中不开仓
-  function open(dir: SimSide): void {
+  function open(dir: SimSide, percent: number, leverage: number, stop: number | null): void {
     const held = position.value
     if (!started.value || (held && held.dir !== dir)) return
     const bar = lastBar.value
@@ -170,12 +201,13 @@ export function useSimBacktest(period: Ref<KlinePeriod>) {
       record.legs.some((l) => l.time === time && l.behavior === (record.dir === 'LONG' ? 'buy' : 'sell')),
     )
     if (openedThisBar) return  // 每根 5m K线只开 1 次仓, 避免同K线多笔冲突
-    const percent = clampPercent(Number(bet.value) || 0)
+    const percentValue = clampPercent(Number(percent) || 0)
+    if (percentValue <= 0) return
     const free = Math.max(equity.value - (held?.margin ?? 0), 0)
-    const margin = Math.min((Math.max(equity.value, 0) * percent) / 100, free)
+    const margin = Math.min((Math.max(equity.value, 0) * percentValue) / 100, free)
     if (margin <= 0) return
-    const leverage = Math.max(Math.floor(Number(lv.value) || 1), 1)
-    const notional = margin * leverage
+    const leverageValue = Math.max(Math.floor(Number(leverage) || 1), 1)
+    const notional = margin * leverageValue
     const heldQty = held?.qty ?? 0
     const qty = heldQty + notional / bar.close
     const pos: SimPosition = {
@@ -184,14 +216,18 @@ export function useSimBacktest(period: Ref<KlinePeriod>) {
       entry: ((held?.entry ?? 0) * heldQty + notional) / qty,
       qty,
       margin: (held?.margin ?? 0) + margin,
-      lv: leverage,
+      fee: (held?.fee ?? 0) + notional * FEE_RATE,
+      lv: leverageValue,
+      stop: stop ?? held?.stop ?? null,
       recordIndex: held?.recordIndex ?? records.value.length,
     }
     const leg: SimLeg = {
       behavior: dir === 'LONG' ? 'buy' : 'sell',
       time,
-      lv: leverage,
-      position: percent,
+      lv: leverageValue,
+      position: percentValue,
+      price: bar.close,
+      stop: pos.stop,
     }
     snapshot.value = cloneSnapshot()
     cash.value -= notional * FEE_RATE
@@ -204,20 +240,27 @@ export function useSimBacktest(period: Ref<KlinePeriod>) {
   }
 
   // 平仓同样按下注百分比: 100% 全平, 其余按比例减仓
-  function close(): void {
+  function close(percent: number): void {
+    const bar = lastBar.value
+    if (bar) closeAt(percent, bar.close)
+  }
+
+  // 统一平仓入口: price 为成交价(手动平仓取收盘, 止损取止损价)
+  function closeAt(percent: number, price: number): void {
     if (!started.value) return
     const pos = position.value
-    const bar = lastBar.value
-    if (!pos || !bar) return
-    const percent = clampPercent(Number(bet.value) || 0)
-    if (percent <= 0) return
-    const fraction = percent / 100
+    if (!pos) return
+    const percentValue = clampPercent(Number(percent) || 0)
+    if (percentValue <= 0) return
+    const fraction = percentValue / 100
     const closeQty = pos.qty * fraction
     if (closeQty <= QTY_EPS) return
     const full = fraction >= 1 || closeQty >= pos.qty - QTY_EPS
     snapshot.value = cloneSnapshot()
-    const realized = (bar.close - pos.entry) * closeQty * pos.side
-    cash.value += realized - closeQty * bar.close * FEE_RATE
+    const realized = (price - pos.entry) * closeQty * pos.side
+    const closeFee = closeQty * price * FEE_RATE
+    const openFee = pos.fee * fraction
+    cash.value += realized - closeFee
     const remainingQty = full ? 0 : pos.qty - closeQty
     position.value = full
       ? null
@@ -225,6 +268,7 @@ export function useSimBacktest(period: Ref<KlinePeriod>) {
           ...pos,
           qty: remainingQty,
           margin: pos.margin * (1 - fraction),
+          fee: pos.fee - openFee,
         }
     records.value = records.value.map((record, index) => {
       if (index !== pos.recordIndex) return record
@@ -237,6 +281,8 @@ export function useSimBacktest(period: Ref<KlinePeriod>) {
             time: lastRevealedTime(),
             lv: pos.lv,
             position: full ? 100 : fraction * 100,
+            price,
+            profit: realized - closeFee - openFee,
           },
         ],
       }
@@ -267,18 +313,20 @@ export function useSimBacktest(period: Ref<KlinePeriod>) {
   return {
     symbol,
     principal,
-    bet,
-    lv,
     started,
     hasMore,
     principalModel,
     displayBars,
     tradeRecords,
     equity,
+    positionDir,
     start,
     play,
-    openLong: () => open('LONG'),
-    openShort: () => open('SHORT'),
+    rewindLastBar,
+    openLong: (percent: number, leverage: number, stop: number | null) =>
+      open('LONG', percent, leverage, stop),
+    openShort: (percent: number, leverage: number, stop: number | null) =>
+      open('SHORT', percent, leverage, stop),
     close,
     undo,
     cancelTest,
