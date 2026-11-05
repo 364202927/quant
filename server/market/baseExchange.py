@@ -1,4 +1,4 @@
-import asyncio,ccxt,traceback
+import asyncio, ccxt, traceback
 import pandas as pd
 import ccxt.pro as ccxtpro
 from concurrent.futures import ThreadPoolExecutor
@@ -6,8 +6,10 @@ from server.market import (kSpot, kSwap, kFuture, kDelivery, kBuy, kSell,
                            kShort, kLong, kMarket, kLimit, eMarketId, kCancel,
                            kOrderFailedStatuses)
 from server.utils import switch, switchFn, tryCatch, slit, str2ms, pdData, err, log, timeFrame2Float, evtFireAsync, kEvt_Market, threadCall, spawnTask
+
 kSymbol = 'coinInfo'
-kWsConnectTimeout = 30  # 单个ws连接建立超时(秒)
+kWsConnectTimeout = 30
+
 
 def _backoff(start: float = 5.0, factor: float = 1.5, cap: float = 60.0):
     delay = start
@@ -15,24 +17,29 @@ def _backoff(start: float = 5.0, factor: float = 1.5, cap: float = 60.0):
         yield delay
         delay = min(delay * factor, cap)
 
+
+def _utcMs(value: object) -> int:
+    if isinstance(value, pd.Timestamp):
+        ts = value.tz_convert('UTC').tz_localize(None) if value.tzinfo is not None else value
+        return int(ts.value // 1_000_000)
+    return str2ms(value)
+
+
 class baseExchange:
 
     def __init__(self, description: str, maxLimit: int):
         self.__description = description
         self._maxLimit = maxLimit
         self._ccxt = None
-        self._title = ''        #绑定的交易所名字
-        self._acc = {}          #账号
-        self._info = { kSymbol: {}, 'api': {}} #coin币种信息,api交易所api信息
+        self._title = ''
+        self._acc = {}
+        self._info = {kSymbol: {}, 'api': {}}
         self._balanceRefreshPending = False
         self._balanceRefreshDelay = 1.0
         self._klineWs: dict[str, ccxtpro.Exchange] = {}
-        self.wsReady = asyncio.Event()   # REST预热完成+WS订阅任务已创建(不等待首条推送,避免无限等待)
-        # 单worker: ccxt同步实例内部的requests.Session和nonce计数器非线程安全,
-        # 多线程并发调用会偶发签名错误/连接池竞态。单worker天然串行,顺带限制单交易所REST并发
+        self.wsReady = asyncio.Event()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f'ccxt-{self.__class__.__name__}')
 
-    # 停机时由launcher调用(不能放run()的finally: 排空在途订单要早于关闭executor)
     def shutdown(self) -> None:
         self._executor.shutdown(wait=False)
 
@@ -46,11 +53,12 @@ class baseExchange:
         return switch({
             'id': self.__class__.__name__,
             'des': self.__description,
-            'title':self._title,
+            'title': self._title,
             'ccxt': self._ccxt,
-            'coinInfo': self._info[kSymbol]}, key=key)
+            'coinInfo': self._info[kSymbol]
+        }, key=key)
 
-    def enroll(self, config: dict,title:str):
+    def enroll(self, config: dict, title: str):
         self._create(config)
         self._title = title
 
@@ -59,9 +67,9 @@ class baseExchange:
         log("~~~~ccxt私有~~~~~\n", dir(self._ccxt))
         log('\n~~~~支持信息~~~~~~\n', self._ccxt.has)
 
-    #账户信息
-    def balance(self,isSpot = True):
-        if not isSpot: return
+    def balance(self, isSpot=True):
+        if not isSpot:
+            return
         bal = self._ccxt.fetch_balance()
         def _pos(src: dict) -> dict:
             return {k: fv for k, v in src.items() if v and (fv := float(v)) > 0}
@@ -77,7 +85,6 @@ class baseExchange:
         self._balanceRefreshPending = True
         spawnTask(self._refreshBalanceLater(), name=f"balanceRefresh:{self.get('title')}")
 
-    # 取数在executor内跑,发事件回到事件循环线程: evtFireAsync要求在loop内调用
     async def _refreshBalanceLater(self) -> None:
         try:
             await asyncio.sleep(self._balanceRefreshDelay)
@@ -89,69 +96,59 @@ class baseExchange:
         finally:
             self._balanceRefreshPending = False
 
-    #余额查询
     def accFree(self, coin: str = '', isPm: bool = False):
         return self._acc.get('free', {}).get(coin or 'USDT', 0)
 
-    #当前交易所的所有币种
     def initMarkets(self, reset: bool = False) -> dict:
         if not reset and self._info.get(kSymbol):
             return self._info[kSymbol]
-        self._info[kSymbol] = {kSpot: {}, kSwap: {}, kFuture: {}, kDelivery: {}}
+        self._info[kSymbol] = {kSpot: {}, kSwap: {}, kFuture: {}}
         markets = self._ccxt.loadMarkets()
         for symbol, market in markets.items():
             if market['active'] and market['type'] in self._info[kSymbol]:
                 self._info[kSymbol][market['type']][symbol] = {
                     'id': market['id'],
-                    'symbol':symbol,
-                    'step':market['precision']['amount'],
+                    'symbol': symbol,
+                    'step': market['precision']['amount'],
                     'priceStep': market['precision'].get('price'),
                     'market': market['limits'].get('market'),
-                    'amount': market['limits']['amount'],   #币个数
+                    'amount': market['limits']['amount'],
                     'price': market['limits']['price'],
-                    'cost': market['limits']['cost']}
+                    'cost': market['limits']['cost']
+                }
         return self._info[kSymbol]
 
     def coinInfo(self, symbol: str) -> tuple:
         category, newSymbol = slit(symbol, '_')
+        market = self.get("coinInfo")
+
         def _direct() -> dict | None:
             categoryData = market.get(category, {})
             direct = categoryData.get(newSymbol)
             if direct is not None:
                 return direct
-            return next((item for item in categoryData.values()
-                         if item.get('id') == newSymbol), None)
-        def _find():
+            return next((item for item in categoryData.values() if item.get('id') == newSymbol), None)
+
+        def _find() -> dict | None:
             res = slit(newSymbol, '-')
-            futureSymbol = newSymbol if res == False else res[0]
+            futureSymbol = newSymbol if res is False else res[0]
             catData = market.get(category, {})
             direct = catData.get(futureSymbol)
             if direct is not None:
                 return direct
             keys = sorted([k for k in catData if k.split(':')[0] == futureSymbol],
-                           key=lambda k: k.split('-')[-1])
+                          key=lambda k: k.split('-')[-1])
             if not keys:
                 return None
             sel = int(res[1]) if res else 0
             return catData.get(keys[sel])
-        market = self.get("coinInfo")
-        info = switchFn({kDelivery: _find,
-                        kFuture: _find,
-                        'default': _direct
-                        }, key=category)
+
+        info = switchFn({kFuture: _find, 'default': _direct}, key=category)
         return category, info
 
-    #symbol: 交易对,seTime: [开始时间, 结束时间],timeframe: K线周期,limit: 单次获取数量，0表示使用交易所最大值
-    def getKline(self, symbol: str, seTime: list, timeframe: str = '5m',
-                 limit: int = 0) -> pd.DataFrame | None:
-        def _utcMs(value: object) -> int:
-            # pdData.raw() 产生的Timestamp已是UTC0；字符串/now按公共时间入口转epoch。
-            if isinstance(value, pd.Timestamp):
-                timestamp = value
-                if timestamp.tzinfo is not None:
-                    timestamp = timestamp.tz_convert('UTC').tz_localize(None)
-                return int(timestamp.value // 1_000_000)
-            return str2ms(value)
+    def _paginateFetch(self, fetchFn, symbol: str, seTime: list, timeframe: str, limit: int) -> pd.DataFrame | None:
+        beginMs = _utcMs(seTime[0]) if len(seTime) > 0 else None
+        endMs = _utcMs(seTime[1]) if len(seTime) > 1 else None
 
         def _sortAndClip(frame: pd.DataFrame) -> pd.DataFrame:
             frame = frame.sort_values('candle_begin_time').reset_index(drop=True)
@@ -161,54 +158,48 @@ class baseExchange:
                 frame = frame[frame.candle_begin_time <= pd.to_datetime(endMs, unit='ms')]
             return frame.reset_index(drop=True)
 
-        beginMs = _utcMs(seTime[0]) if len(seTime) > 0 else None
-        endMs = _utcMs(seTime[1]) if len(seTime) > 1 else None
-        dateFrame = self._marketKline(symbol, beginMs, endMs, timeframe, limit)
-        if dateFrame is None or dateFrame.empty:
-            return dateFrame
-        dateFrame = dateFrame.sort_values('candle_begin_time').reset_index(drop=True)
+        df = fetchFn(symbol, beginMs, endMs, timeframe, limit)
+        if df is None or df.empty:
+            return df
+        df = df.sort_values('candle_begin_time').reset_index(drop=True)
         if not endMs:
-            return dateFrame
-        # 准备进行分页获取
-        allData = [dateFrame]
+            return df
+
+        allData = [df]
         intervalMs = int(timeFrame2Float(timeframe) * 1000)
-        log(f"开始从交易所分页获取K线: {symbol}")
         pageBeginMs = beginMs
         while True:
-            lastPdTime = dateFrame.iloc[-1].candle_begin_time
-            lastTimeMs = int(pd.Timestamp(lastPdTime).value // 1_000_000)
+            lastTimeMs = int(pd.Timestamp(df.iloc[-1].candle_begin_time).value // 1_000_000)
             nextBeginMs = lastTimeMs + intervalMs
-            if nextBeginMs > endMs:
-                log("循环退出:",nextBeginMs,'>',endMs)
+            if nextBeginMs > endMs or (pageBeginMs is not None and nextBeginMs <= pageBeginMs):
                 break
-            if pageBeginMs is not None and nextBeginMs <= pageBeginMs:
-                log("分页退出: 游标未前进", nextBeginMs, '<=', pageBeginMs)
+            df = fetchFn(symbol, nextBeginMs, endMs, timeframe, limit)
+            if df is None or df.empty:
                 break
-            dateFrame = self._marketKline(symbol, nextBeginMs, endMs, timeframe, limit)
-            # 如交易所因任何原因没有返回新数据，立刻跳出防止死循环
-            if dateFrame is None or dateFrame.empty:
-                break
-            dateFrame = dateFrame.sort_values('candle_begin_time').reset_index(drop=True)
-            allData.append(dateFrame)
+            df = df.sort_values('candle_begin_time').reset_index(drop=True)
+            allData.append(df)
             pageBeginMs = nextBeginMs
-        #合并
+
         if len(allData) == 1:
             return _sortAndClip(allData[0])
-        allpd = pdData()
-        allpd.format(allData, style='concat')
-        return _sortAndClip(allpd.raw())
+        merged = pd.concat(allData, ignore_index=True).drop_duplicates(subset=['candle_begin_time'], keep='last')
+        return _sortAndClip(merged)
 
-    def order(self, typeState: str, symbol: str, totelPrice, amount: float, price: float | None = None, isMarket=False, inForce='GTC', posSide: str | None = None, lv: int = 1, clientOrderId: str | None = None):
+    def getKline(self, symbol: str, seTime: list, timeframe: str = '5m', limit: int = 0) -> pd.DataFrame | None:
+        return self._paginateFetch(self._marketKline, symbol, seTime, timeframe, limit)
+
+    def getOiHist(self, symbol: str, seTime: list, timeframe: str = '5m', limit: int = 0) -> pd.DataFrame | None:
+        return self._paginateFetch(self._marketOi, symbol, seTime, timeframe, limit)
+
+    def order(self, typeState: str, symbol: str, totelPrice, amount: float, price: float | None = None,
+              isMarket=False, inForce='GTC', posSide: str | None = None, lv: int = 1, clientOrderId: str | None = None):
         category, symbolInfo = self.coinInfo(symbol)
         kwargs = {'state': typeState, 'symbol': symbolInfo['id']}
         isSpot = category == kSpot
-        def _sporOrder(state: str, symbol, totelPrice=None, amount=None, price=None, clientOrderId=None):
+
+        def _spotOrder(state: str, symbol, totelPrice=None, amount=None, price=None, clientOrderId=None):
             extraParams = {'clientOrderId': clientOrderId} if clientOrderId else {}
-            params = {'symbol': symbol.get('id'),
-                    'side': state,
-                    'type': kMarket,
-                    'amount': amount,
-                    'price':None}
+            params = {'symbol': symbol.get('id'), 'side': state, 'type': kMarket, 'amount': amount, 'price': None}
             if amount and price:
                 params.update(type=kLimit, price=price)
             elif state == kBuy and amount is None:
@@ -218,36 +209,32 @@ class baseExchange:
             if extraParams:
                 params['params'] = extraParams
             return self._ccxt.create_order(**params)
-        def _setkWargs():
-            nonlocal kwargs
+
+        def _setKwargs():
             kwargs.update(symbol=symbolInfo, totelPrice=totelPrice, amount=amount, price=price, clientOrderId=clientOrderId)
             if isSpot:
                 return
             kwargs.update(symbol=symbol, lv=lv, posSide=posSide, isMarket=isMarket, inForce=inForce)
             kwargs.pop('totelPrice', None)
+
         def _setCancel():
             nonlocal kwargs
-            kwargs = {'id':totelPrice, 'symbol':symbolInfo.get('symbol')}
-            if isSpot:
-                return
-            kwargs['symbol'] = symbol
+            kwargs = {'id': totelPrice, 'symbol': symbolInfo.get('symbol') if isSpot else symbol}
+
         def _cancelSpot(symbol: str, id: str):
             if id:
                 return self._ccxt.cancelOrder(id, symbol)
             return [self._ccxt.cancelOrder(o.get('id'), symbol) for o in self._ccxt.fetch_open_orders(symbol)]
-        #logic
-        switchFn({kCancel: _setCancel,
-                    'default': _setkWargs}, 
-                    key=typeState)
-        
+
+        switchFn({kCancel: _setCancel, 'default': _setKwargs}, key=typeState)
         log("~~~~~~send order~~~~~~~", kwargs)
-        dispatch = {kBuy: _sporOrder if isSpot else self._contractOrder,
-                    kSell: _sporOrder if isSpot else self._contractOrder,
-                    kCancel: _cancelSpot if isSpot else self._cancelOrder}
+        dispatch = {
+            kBuy: _spotOrder if isSpot else self._contractOrder,
+            kSell: _spotOrder if isSpot else self._contractOrder,
+            kCancel: _cancelSpot if isSpot else self._cancelOrder
+        }
         fn = dispatch.get(typeState)
-        if not fn:
-            return False
-        return fn(**kwargs)
+        return fn(**kwargs) if fn else False
 
     def _klineWsClient(self, category: str) -> ccxtpro.Exchange:
         client = self._klineWs.get(category)
@@ -262,8 +249,7 @@ class baseExchange:
         self._klineWs[category] = client
         return client
 
-    async def watchKlines(self, category: str, symbols: list[str],
-                          timeframe: str = '5m') -> dict[str, list]:
+    async def watchKlines(self, category: str, symbols: list[str], timeframe: str = '5m') -> dict[str, list]:
         symbolMap: dict[str, str] = {}
         subscriptions: list[list[str]] = []
         for symbol in symbols:
@@ -275,8 +261,7 @@ class baseExchange:
             subscriptions.append([unified, timeframe])
         if not subscriptions:
             return {}
-        result = await self._klineWsClient(category).watch_ohlcv_for_symbols(
-            subscriptions, limit=1)
+        result = await self._klineWsClient(category).watch_ohlcv_for_symbols(subscriptions, limit=1)
         latest: dict[str, list] = {}
         for unified, timeframes in result.items():
             candles = timeframes.get(timeframe, []) if isinstance(timeframes, dict) else []
@@ -284,7 +269,9 @@ class baseExchange:
                 latest[symbolMap[unified]] = candles[-1]
         return latest
 
-    #获取个人交易记录
+    async def watchLiquidations(self, symbols: list[str]) -> list[dict]:
+        return []
+
     def trades(self, symbol: str, limit: int = 500) -> list[dict]:
         category, symbolInfo = self.coinInfo(symbol)
         if category == kSwap:
@@ -292,13 +279,12 @@ class baseExchange:
         rt = tryCatch(lambda: self._ccxt.fetch_my_trades(symbolInfo['symbol'], limit=limit))
         return rt or []
 
-    #批量下单
     def batchOrders(self, category: str, orders: list[dict]) -> list:
         if not orders or len(orders) > 5:
             err("batchOrders: 订单数量需在1-5之间")
             return []
         return self._batchOrders(category, orders)
-    # 修改订单
+
     def editOrder(self, orderID: str, symbol: str, side: str, amount: float,
                   price: float, clientOrderId: str | None = None) -> dict | None:
         category, symbolInfo = self.coinInfo(symbol)
@@ -307,12 +293,12 @@ class baseExchange:
         params = self._orderParams(category)
         if category == kSpot and clientOrderId:
             params = {**params, 'newClientOrderId': clientOrderId}
-        return self._ccxt.edit_order(str(orderID), symbolInfo.get('symbol') or symbolInfo.get('id'),'limit', side, amount, price, params)
-    #交易所/账户类型相关的 fetch/edit 参数
+        return self._ccxt.edit_order(str(orderID), symbolInfo.get('symbol') or symbolInfo.get('id'),
+                                     'limit', side, amount, price, params)
+
     def _orderParams(self, category: str) -> dict:
         return {}
-    
-    # WebSocket 入口
+
     async def run(self) -> None:
         ws_pairs = self._wsListen()
         if not ws_pairs:
@@ -338,9 +324,10 @@ class baseExchange:
             spawnTask(coro, name=f"ws:{label}:{market_type}:{self.get('title')}")
             for exchange, market_type in connected
             for label, coro in (('balance', self._listen_balance(exchange, market_type)),
-                                ('orders', self._listen_orders(exchange, market_type)))]
+                                ('orders', self._listen_orders(exchange, market_type)))
+        ]
         self.wsReady.set()
-        log(f"~~~~ws 开始监听~~~")
+        log("~~~~ws 开始监听~~~")
         try:
             await asyncio.gather(*tasks)
         except asyncio.CancelledError:
@@ -350,8 +337,9 @@ class baseExchange:
 
     def _wsListen(self) -> list[tuple[ccxtpro.Exchange, str]]:
         return []
+
     async def _close_ws(self, ws_pairs: list[tuple]) -> None:
-        await asyncio.gather(*[e.close() for e, _ in ws_pairs],return_exceptions=True)
+        await asyncio.gather(*[e.close() for e, _ in ws_pairs], return_exceptions=True)
 
     async def _ws_loop(self, label: str, market_type: str, callback):
         delays = _backoff()
@@ -363,15 +351,15 @@ class baseExchange:
                 raise
             except ccxt.AuthenticationError as e:
                 delay = next(delays)
-                print(f"[{market_type}] {label}认证失败: {e} — {delay:.0f}s 后重试")
+                err(f"[{market_type}] {label}认证失败: {e} — {delay:.0f}s 后重试")
                 await asyncio.sleep(delay)
             except ccxt.NetworkError as e:
                 delay = next(delays)
-                print(f"[{market_type}] {label}网络异常: [{type(e).__name__}] {e} — {delay:.0f}s 后重试")
+                err(f"[{market_type}] {label}网络异常: [{type(e).__name__}] {e} — {delay:.0f}s 后重试")
                 await asyncio.sleep(delay)
             except Exception as e:
                 delay = next(delays)
-                print(f"[{market_type}] {label}严重错误: {e}")
+                err(f"[{market_type}] {label}严重错误: {e}")
                 traceback.print_exc()
                 await asyncio.sleep(delay)
 
@@ -408,14 +396,18 @@ class baseExchange:
 
     def _create(self, config: dict):
         self._info['api'] = {'apiKey': config['apiKey'], 'secret': config['secret']}
+
     def orderBook(self, symbol: str, limit: int = 5): pass
-    def depth(self, symbol, limit): pass
-    def tickers(self, symbol): pass
-    def findOrder(self, symbol: str, orderId: str = '',isPos = True,isOpen = False): pass 
+    def depth(self, symbol: str, limit: int = 500): pass
+    def tickers(self, symbol: str): pass
+    def marketTrades(self, symbol: str, limit: int = 500): pass
+    def findOrder(self, symbol: str, orderId: str = '', isPos=True, isOpen=False): pass
     def _accPm(self, account, coin) -> float: return 0
     def _contractOrder(self, state: str, symbol: dict, amount: float, isMarket, inForce, price: float | None = None, lv: int = 1, posSide: str | None = None, clientOrderId: str | None = None): pass
     def _cancelOrder(self, symbol: str, id: str): pass
     def _batchOrders(self, category, orders): pass
-    def _trades(self, symbol: str, limit: int = 500) -> list[dict]:pass
-    def _marketKline(self, symbol: str, beginTime: int | None, endTime = None, timeframe: str = '5m', limit: int = 1000):
+    def _trades(self, symbol: str, limit: int = 500) -> list[dict]: pass
+    def _marketOi(self, symbol: str, beginTime: int | None, endTime: int | None = None, timeframe: str = '5m', limit: int = 500) -> pd.DataFrame | None: return None
+
+    def _marketKline(self, symbol: str, beginTime: int | None, endTime=None, timeframe: str = '5m', limit: int = 1000):
         return self._ccxt.fetch_ohlcv(symbol=symbol, timeframe=timeframe, since=beginTime, limit=limit)

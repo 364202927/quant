@@ -1,14 +1,19 @@
 import json
+import time
 from server.market.baseExchange import *
 from server.market import kPm
 from server.utils import log, binanceTimestamp
 
-kMaxLimit = 1000   # 现货最大 K 线
-kfMaxLimit = 1500  # 合约最大
-
+kMaxLimit = 1000    # 现货最大 K 线
+kfMaxLimit = 1500   # 合约最大 K 线
+kOiMaxLimit = 500   # OI历史单次最大条数
+kOiMaxDaysMs = 29 * 86400 * 1000  # 币安OI历史仅保留30天,取29天安全边界
+kFullKlineHead = (
+    "candle_begin_time", "open", "high", "low", "close", "vol",
+    "quote_vol", "taker_buy_vol", "taker_buy_quote_vol"
+)
 
 class BinancePAPI(ccxtpro.binance):
-    #修复 ccxt.pro PAPI 账户资金键名混乱
     def handle_balance(self, client, message):
         self.balance.setdefault("papi", {})
         self.balance[""] = self.balance["papi"]
@@ -20,42 +25,43 @@ class BinancePAPI(ccxtpro.binance):
                 if "balance" in key.lower():
                     client.resolve(snapshot, key)
 
-
 class binance(baseExchange):
     '币安:只支持 现货/统一账号下的u本位'
 
     def __init__(self, description: str):
         super().__init__(description, kfMaxLimit)
-        self._defaultLv: dict[str, int] = {}  # {symbol_id: leverage}
-    
+        self._defaultLv: dict[str, int] = {}
+
     def _create(self, config: dict):
         super()._create(config)
         api = self._info['api']
         proxy = 'socks5://127.0.0.1:10808'
 
         def _wsCreate(cls, **options):
-            return cls({'apiKey':          api['apiKey'],
-                        'secret':          api['secret'],
-                        'socksProxy':      proxy,
-                        'wsSocksProxy':    proxy,
-                        'enableRateLimit': True,
-                        'timeout':         30000,
-                        'options':         options,
-                    })
-        #ccxt
+            return cls({
+                'apiKey':          api['apiKey'],
+                'secret':          api['secret'],
+                'socksProxy':      proxy,
+                'wsSocksProxy':    proxy,
+                'enableRateLimit': True,
+                'timeout':         30000,
+                'options':         options,
+            })
+
         self._ccxt = ccxt.binance({
             'apiKey':          api['apiKey'],
             'secret':          api['secret'],
             'timeout':         30000,
             'enableRateLimit': True,
-            'options': {'adjustForTimeDifference': True,
-                    'recvWindow':  10000,
-                    'defaultType': kSpot},
+            'options': {
+                'adjustForTimeDifference': True,
+                'recvWindow': 10000,
+                'defaultType': kSpot
+            },
             'portfolioMargin': True,
             'proxies': {'http': proxy, 'https': proxy},
         })
         self._ccxt.load_time_difference()
-        # ws
         self._ccxtSpot = _wsCreate(ccxtpro.binance, defaultType='spot')
         self._ccxtUm = _wsCreate(BinancePAPI, defaultType='papi', portfolioMargin=True)
         self._klineSpot = _wsCreate(ccxtpro.binance, defaultType='spot')
@@ -66,14 +72,12 @@ class binance(baseExchange):
         self._klineWs[category] = client
         return client
 
-    #http取账号数据
-    def balance(self, isSpot = True) -> dict:
+    def balance(self, isSpot=True) -> dict:
         super().balance(isSpot)
         pmAcc = self._ccxt.sapiGetPortfolioAccount()
         pmCoin = self._ccxt.papi_get_balance()
         coin = {a: twb for item in pmCoin
                 if (a := item['asset']) and (twb := float(item.get('totalWalletBalance', 0))) != 0}
-		# 返回格式:{'total':{},'free':{},kPm:{}}
         self._acc[kPm] = {
             'equity': float(pmAcc['accountEquity']),
             'free': float(pmAcc['totalAvailableBalance']),
@@ -83,24 +87,20 @@ class binance(baseExchange):
         }
         return self._acc
 
-    def accFree(self, coin: str = '',isPm = False):
+    def accFree(self, coin: str = '', isPm=False):
         if isPm:
-            return self._acc[kPm].get('free') #联合账号可用金额
+            return self._acc[kPm].get('free')
         return super().accFree(coin)
 
     def _orderParams(self, category: str) -> dict:
-        if category in (kSwap, kFuture, kDelivery):
-            return {'portfolioMargin': True}
-        return {}
+        return {'portfolioMargin': True} if category in (kSwap, kFuture) else {}
 
-	# 订单查询
     def findOrder(self, symbol: str, orderId: str | int = '', isPos=True, isOpen=False):
         id, category = '', ''
         if symbol:
             category, symbolInfo = self.coinInfo(symbol)
             id = symbolInfo.get('id')
         targetId = str(orderId) if str(orderId) not in ('', '-1') else ''
-        # 现货挂单
         if category == kSpot:
             open_orders = self._ccxt.fetch_open_orders(id)
             if targetId:
@@ -116,35 +116,33 @@ class binance(baseExchange):
                 open_orders = [o for o in open_orders
                                if str(o.get('orderId') or o.get('id') or '') == targetId]
         if isPos:
-            pos_orders = [{'symbol': o['symbol'],
-                           'dir': (kBuy if float(o['positionAmt']) > 0 else kSell) + '_' + o['positionSide'],
-                           'side': o['positionSide'],
-                           'open': o['entryPrice'],
-                           'lv': o['leverage'],
-                           'unRealized': o['unRealizedProfit'],
-                           'amount': abs(float(o['positionAmt']))}
-                          for o in self._ccxt.papiGetUmPositionRisk()
-                          if float(o['positionAmt']) != 0]
+            pos_orders = [{
+                'symbol': o['symbol'],
+                'dir': (kBuy if float(o['positionAmt']) > 0 else kSell) + '_' + o['positionSide'],
+                'side': o['positionSide'],
+                'open': o['entryPrice'],
+                'lv': o['leverage'],
+                'unRealized': o['unRealizedProfit'],
+                'amount': abs(float(o['positionAmt']))
+            } for o in self._ccxt.papiGetUmPositionRisk() if float(o['positionAmt']) != 0]
             if id:
                 pos_orders = [p for p in pos_orders if p['symbol'] == id]
-        if not isPos:
-            return open_orders
-        return open_orders, pos_orders
-    # ── 合约下单 ──
-    def _contractOrder(self, state: str, symbol: dict, amount: float, isMarket: bool, inForce: str, price: float | None = None, lv: int = 1, posSide: str | None = None, clientOrderId: str | None = None):
+        return (open_orders, pos_orders) if isPos else open_orders
+
+    def _contractOrder(self, state: str, symbol: str, amount: float, isMarket: bool, inForce: str,
+                       price: float | None = None, lv: int = 1, posSide: str | None = None, clientOrderId: str | None = None):
         category, symbolInfo = self.coinInfo(symbol)
         sid = symbolInfo.get('id')
         if self._defaultLv.get(sid) != lv:
-            isUm = category in (kSwap, kFuture)
-            lvApi = self._ccxt.papiPostUmLeverage if isUm else self._ccxt.papiPostCmLeverage
-            lvApi(params={'symbol': sid, 'leverage': lv, 'timestamp': binanceTimestamp()})
+            self._ccxt.papiPostUmLeverage(params={'symbol': sid, 'leverage': lv, 'timestamp': binanceTimestamp()})
             self._defaultLv[sid] = lv
         params = {
             'symbol': sid,
             'side': state.upper(),
             'positionSide': posSide,
             'quantity': amount,
-            'type': kMarket if isMarket else kLimit}
+            'type': kMarket if isMarket else kLimit
+        }
         if not isMarket:
             params['price'] = price
             params['timeInForce'] = inForce
@@ -152,105 +150,150 @@ class binance(baseExchange):
             params['newClientOrderId'] = clientOrderId
         return self._ccxt.papiPostUmOrder(params=params)
 
-    # ── 合约撤单 ──
     def _cancelOrder(self, symbol: str, id: str):
-        category, symbolInfo = self.coinInfo(symbol)
+        _, symbolInfo = self.coinInfo(symbol)
         sid = symbolInfo.get('id')
         if not id:
             return self._ccxt.papiDeleteUmAllOpenOrders(params={'symbol': sid, 'timestamp': binanceTimestamp()})
         return self._ccxt.papiDeleteUmOrder(params={'symbol': sid, 'orderId': id, 'timestamp': binanceTimestamp()})
 
-    # ── 批量下单 ──
     def _batchOrders(self, category: str, orders: list[dict]):
-        """批量下单，最多5单"""
         batchList = []
         for order in orders:
             isLimit = order.get('price') is not None
-            item = {'symbol': order['symbol'],
-                    'side': order['side'].upper(),
-                    'positionSide': order['posSide'],
-                    'quantity': str(order['amount']),
-                    'type': kLimit if isLimit else kMarket}
+            item = {
+                'symbol': order['symbol'],
+                'side': order['side'].upper(),
+                'positionSide': order['posSide'],
+                'quantity': str(order['amount']),
+                'type': kLimit if isLimit else kMarket
+            }
             if isLimit:
                 item['price'] = str(order['price'])
                 item['timeInForce'] = order.get('timeInForce', 'GTC')
             batchList.append(item)
-
         params = {'batchOrders': json.dumps(batchList), 'timestamp': binanceTimestamp()}
-        # 仅支持 PM 模式 u本位
         return tryCatch(lambda: self._ccxt.papiPostUmBatchOrders(params=params))
 
-    # ── K线 ──
+    # ── K线 (同时返回OHLCV与主动买卖成交量列) ──
     def _marketKline(self, symbol: str, beginTime: int | None, endTime: int | None = None,
                      timeframe: str = '5m', limit: int = 0) -> pd.DataFrame | None:
-        category, newSymbol = slit(symbol, '_')
-        if category == kSpot:
-            self._maxLimit = kMaxLimit
-            kLineData = super()._marketKline(
-                newSymbol, beginTime, endTime, timeframe=timeframe, limit=limit or self._maxLimit)
-        elif category in (kSwap, kFuture, kDelivery):
-            self._maxLimit = kfMaxLimit
-            params = {'symbol': newSymbol,
-                      'interval': timeframe,
-                      'limit': limit or kfMaxLimit}
-            if beginTime is not None:
-                params['startTime'] = beginTime
-            if endTime is not None:
-                params['endTime'] = endTime
-            kLineData = self._ccxt.fapiPublicGetKlines(params=params)
-            if not kLineData:
-                return None
-        else:
-            raise ValueError(f"未知的交易品种类型: {category!r} (symbol={symbol!r})")
+        category, symbolInfo = self.coinInfo(symbol)
+        if symbolInfo is None:
+            raise ValueError(f"未知的交易对: {symbol!r}")
+        sid = symbolInfo['id']
+        isSpot = category == kSpot
+        self._maxLimit = kMaxLimit if isSpot else kfMaxLimit
+        params = {'symbol': sid, 'interval': timeframe, 'limit': limit or self._maxLimit}
+        if beginTime is not None:
+            params['startTime'] = beginTime
+        if endTime is not None:
+            params['endTime'] = endTime
 
-        kline = pdData()
-        kline.format(kLineData)
+        api = self._ccxt.publicGetKlines if isSpot else self._ccxt.fapiPublicGetKlines
+        rawRows = tryCatch(lambda: api(params=params))
+        if not rawRows:
+            return None
+        # 提取: 0:开盘时间, 1:open, 2:high, 3:low, 4:close, 5:vol, 7:quote_vol, 9:taker_buy_vol, 10:taker_buy_quote_vol
+        trimmed = [[r[0], r[1], r[2], r[3], r[4], r[5], r[7], r[9], r[10]] for r in rawRows]
+        kline = pdData(head=kFullKlineHead)
+        kline.format(trimmed, style='candle')
         return kline.raw()
 
-    # 深度数据
-    def depth(self, symbol: str, limit: int):
-        category, newSymbol = slit(symbol, '_')
-        params = {'symbol': newSymbol, 'limit': limit}
-        return tryCatch(lambda: switchFn({kSpot: self._ccxt.publicGetDepth,
-                                            kSwap: self._ccxt.fapiPublicGetDepth,
-                                            kFuture: self._ccxt.fapiPublicGetDepth,
-                                            kDelivery: self._ccxt.dapiPublicGetDepth
-                                        }, key=category, params=params))
+    # ── 合约持仓量历史 (仅U本位支持, 现货返回None) ──
+    def _marketOi(self, symbol: str, beginTime: int | None, endTime: int | None = None,
+                  timeframe: str = '5m', limit: int = 0) -> pd.DataFrame | None:
+        category, symbolInfo = self.coinInfo(symbol)
+        if category == kSpot or symbolInfo is None:
+            return None
+        minAllowedMs = int(time.time() * 1000) - kOiMaxDaysMs
+        params = {
+            'symbol': symbolInfo['id'],
+            'period': timeframe,
+            'limit': min(limit or kOiMaxLimit, kOiMaxLimit)
+        }
+        if beginTime is not None:
+            params['startTime'] = max(beginTime, minAllowedMs)
+        if endTime is not None:
+            params['endTime'] = endTime
+            if params.get('startTime', 0) >= endTime:
+                return None
 
-    # 成交历史
-    def trades(self, symbol: str, limit: int):
-        category, newSymbol = slit(symbol, '_')
-        params = {'symbol': newSymbol, 'limit': limit}
-        return tryCatch(lambda: switchFn({ kSpot: self._ccxt.publicGetTrades,
-                                            kSwap: self._ccxt.fapiPublicGetTrades,
-                                            kFuture: self._ccxt.fapiPublicGetTrades,
-                                            kDelivery: self._ccxt.dapiPublicGetTrades
-                                        }, key=category, params=params))
+        rawOi = tryCatch(lambda: self._ccxt.fapiDataGetOpenInterestHist(params=params))
+        if not rawOi:
+            return None
+        rows = [[int(item['timestamp']), float(item['sumOpenInterest']), float(item['sumOpenInterestValue'])]
+                for item in rawOi]
+        oiPd = pdData(head=("candle_begin_time", "oi", "oi_val"))
+        oiPd.format(rows, style='candle')
+        return oiPd.raw()
 
-    # ── 最新价格 ──
+    # ── 深度快照 (支撑盘口Heatmap) ──
+    def depth(self, symbol: str, limit: int = 500):
+        category, symbolInfo = self.coinInfo(symbol)
+        if symbolInfo is None:
+            return None
+        params = {'symbol': symbolInfo['id'], 'limit': limit}
+        api = self._ccxt.publicGetDepth if category == kSpot else self._ccxt.fapiPublicGetDepth
+        return tryCatch(lambda: api(params=params))
+
+    # ── 监听合约实时强平流 (支撑清算Heatmap) ──
+    async def watchLiquidations(self, symbols: list[str]) -> list[dict]:
+        symbolMap: dict[str, str] = {}
+        unifiedList: list[str] = []
+        for sym in symbols:
+            cat, info = self.coinInfo(sym)
+            if cat in (kSwap, kFuture) and info is not None:
+                symbolMap[info['symbol']] = sym
+                unifiedList.append(info['symbol'])
+        if not unifiedList or not hasattr(self._klineUm, 'watch_liquidations_for_symbols'):
+            await asyncio.sleep(5.0)
+            return []
+        liqs = await self._klineUm.watch_liquidations_for_symbols(unifiedList)
+        results = []
+        for item in (liqs or []):
+            origSym = symbolMap.get(item.get('symbol'))
+            if not origSym:
+                continue
+            info = item.get('info', {})
+            oData = info.get('o', info)
+            side = str(oData.get('S') or item.get('side') or '').upper()
+            qty = float(oData.get('q') or item.get('amount') or 0.0)
+            price = float(oData.get('ap') or oData.get('p') or item.get('price') or 0.0)
+            # 强平单 direction: SELL代表多头被强平卖出, BUY代表空头被强平买入
+            results.append({
+                'symbol': origSym,
+                'liq_long': qty * price if side == 'SELL' else 0.0,
+                'liq_short': qty * price if side == 'BUY' else 0.0,
+            })
+        return results
+
+    # ── 市场公开成交历史 (避免与基类个人成交 trades 冲突) ──
+    def marketTrades(self, symbol: str, limit: int = 500):
+        category, symbolInfo = self.coinInfo(symbol)
+        if symbolInfo is None:
+            return []
+        params = {'symbol': symbolInfo['id'], 'limit': limit}
+        api = self._ccxt.publicGetTrades if category == kSpot else self._ccxt.fapiPublicGetTrades
+        return tryCatch(lambda: api(params=params)) or []
+
     def tickers(self, symbol: str):
-        category, newSymbol = slit(symbol, '_')
-        params = {'symbol': newSymbol}
-        return tryCatch(lambda: switchFn({kSpot: self._ccxt.publicGetTickerPrice,
-                                        kSwap: self._ccxt.fapiPublicGetTickerPrice,
-                                        kFuture: self._ccxt.fapiPublicGetTickerPrice,
-                                        kDelivery: self._ccxt.dapiPublicGetTickerPrice
-                                    }, key=category, params=params))
+        category, symbolInfo = self.coinInfo(symbol)
+        if symbolInfo is None:
+            return None
+        params = {'symbol': symbolInfo['id']}
+        api = self._ccxt.publicGetTickerPrice if category == kSpot else self._ccxt.fapiPublicGetTickerPrice
+        return tryCatch(lambda: api(params=params))
 
-    # ── 订单本 ──
     def orderBook(self, symbol: str, limit: int = 5):
         _, symbolInfo = self.coinInfo(symbol)
         return self._ccxt.fetch_order_book(symbol=symbolInfo.get('id'), limit=limit)
 
-    # ── 资金费率 ──
     def fundingRate(self, symbol: str, category: str):
-        _, newSymbol = slit(symbol, '_')
-        params = {'symbol': newSymbol}
-        isUm = category in (kSwap, kFuture)
-        api = self._ccxt.fapiPublicGetFundingRate if isUm else self._ccxt.dapiPublicGetFundingRate
-        return tryCatch(lambda: api(params=params))
-    
-    # ws监听
+        _, symbolInfo = self.coinInfo(symbol)
+        if symbolInfo is None:
+            return None
+        return tryCatch(lambda: self._ccxt.fapiPublicGetFundingRate(params={'symbol': symbolInfo['id']}))
+
     def _wsListen(self) -> list[tuple]:
-        return [(self._ccxtSpot, 'SPOT'),
-                (self._ccxtUm,   'UM_FUTURE')]
+        return [(self._ccxtSpot, 'SPOT'), (self._ccxtUm, 'UM_FUTURE')]
