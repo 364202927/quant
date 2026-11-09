@@ -1,3 +1,4 @@
+import math
 from typing import TypedDict
 
 kPm = 'PortfolioMargin'  # 统一账号
@@ -13,6 +14,22 @@ kOfHead = (
     "candle_begin_time", "quote_vol", "taker_buy_vol", "taker_buy_quote_vol",
     "oi", "oi_val", "liq_long_vol", "liq_short_vol", "ob_bids", "ob_asks"
 )
+# 1m 热力数据(深度+清算热力输入), 纯REST采集, 不含WS清算列
+kHeatHead = (
+    "candle_begin_time", "open", "high", "low", "close", "vol",
+    "quote_vol", "taker_buy_vol", "taker_buy_quote_vol",
+    "oi", "oi_val", "ob_bids", "ob_asks"
+)
+
+
+def priceStep(price: float) -> float:
+    """按价格量级取固定档位: BTC 76k≈50, ETH 3k≈2, DOGE 0.2≈0.0001"""
+    target = max(abs(price) * 0.0005, 1e-8)
+    magnitude = 10 ** math.floor(math.log10(target))
+    for factor in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if target <= factor * magnitude:
+            return round(factor * magnitude, 10)
+    return round(10 * magnitude, 10)
 
 # ccxt 统一后的订单失败终态
 kOrderFailedStatuses: tuple[str, ...] = (
@@ -45,6 +62,9 @@ eMarketId = {
     'uOpenOrder':    1304,      # 更新本地待成交订单追踪信息
     'checkOrders':   1305,      # 检查待成交订单
     'gcOrderFlow':   1306,      # 获取OrderFlow数据
+    'gcFunding':     1307,      # 获取资金费率历史
+    'gcHeat':        1308,      # 获取1m热力数据(深度/清算)
+    'gcHeatInfo':    1309,      # 获取1m热力最新写入时间
 }
 
 # oms下单优先度
@@ -59,7 +79,7 @@ __all__ = [
     'kPm', 'kSpot', 'kSwap', 'kFuture', 'kDelivery',
     'kBuy', 'kSell', 'kFind', 'kMarket', 'kLimit',
     'kLong', 'kShort',
-    'kKlineHead', 'kOfHead',
+    'kKlineHead', 'kOfHead', 'kHeatHead', 'priceStep',
     'kOrderFailedStatuses',
     'eMarketId',
     'kPriority_ForceClose', 'kPriority_Cancel', 'kPriority_Normal',

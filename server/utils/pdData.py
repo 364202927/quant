@@ -1,5 +1,4 @@
-import glob
-import os
+import glob,os,json
 from functools import reduce
 from typing import Any
 
@@ -15,6 +14,17 @@ pd.set_option('expand_frame_repr', False)
 pd.set_option('display.float_format', '{:.3f}'.format)
 
 
+def _mergeObBuckets(series: pd.Series) -> str:
+    """将大周期(如1h/1d)内所有5m的盘口JSON分桶合并(同价格桶取最大挂单量, 过滤空JSON)"""
+    merged: dict[str, float] = {}
+    for val in series.dropna():
+        if not isinstance(val, str) or len(val) <= 2 or not val.startswith('{'):
+            continue
+        for k, v in json.loads(val).items():
+            if v > merged.get(k, 0.0):
+                merged[k] = v
+    return json.dumps(merged, separators=(',', ':')) if merged else np.nan
+
 class pdData:
     "pd时间类型数据处理和格式化: 内部(raw)统一存无时区UTC0, 对外 get()/resample() 才转本地时区字符串"
     
@@ -28,8 +38,8 @@ class pdData:
         'oi_val': 'last',
         'liq_long_vol': 'sum',
         'liq_short_vol': 'sum',
-        'ob_bids': 'last',
-        'ob_asks': 'last',
+        'ob_bids': _mergeObBuckets,
+        'ob_asks': _mergeObBuckets,
     }
     _ohlcvAgg = {'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last', 'vol': 'sum'}
 
@@ -103,8 +113,16 @@ class pdData:
 
     @staticmethod
     def _normalizeTime(values: Any) -> Any:
-        isMs = (isinstance(values, (int, float, np.integer, np.floating))
-                or (isinstance(values, pd.Series) and pd.api.types.is_numeric_dtype(values)))
+        isMs = isinstance(values, (int, float, np.integer, np.floating))
+        if isinstance(values, pd.Series):
+            if pd.api.types.is_object_dtype(values) or isinstance(values.dtype, pd.StringDtype):
+                numeric = pd.to_numeric(values, errors='coerce')
+                # 交易所原始K线常把毫秒时间戳以字符串返回(如 '1769903700000')
+                if len(values) and numeric.notna().all() and (numeric.abs() >= 10 ** 11).all():
+                    values = numeric
+            isMs = pd.api.types.is_numeric_dtype(values)
+        elif isinstance(values, str) and values.strip().isdigit() and len(values.strip()) >= 11:
+            values, isMs = int(values), True
         converted = pd.to_datetime(values, unit='ms' if isMs else None, errors='coerce', utc=True)
         if isinstance(converted, pd.Series):
             return converted.dt.tz_localize(None)
@@ -273,6 +291,59 @@ class pdData:
         filePaths = sorted(glob.glob(pattern), reverse=True)
         frames = [pf for pf in map(loadFile, filePaths if isFull else filePaths[:1])
                   if pf is not None and not pf.empty]
+        if not frames:
+            return False
+        self.format(frames, style='concat')
+        return True
+
+    @staticmethod
+    def _readParquet(path: str, columns: list[str] | None = None) -> pd.DataFrame | None:
+        if columns:
+            try:
+                return pd.read_parquet(path, columns=list(columns))
+            except (ValueError, KeyError, OSError):
+                pass  # 列缺失/读取失败时回退全列
+        return loadFile(path)
+
+    # 只读与 [start, end] 重叠的年份文件; 字符串按本地时区处理, Timestamp 视为 UTC(与 resample 一致)
+    def readRange(self, fileName: str, start=None, end=None, columns: list[str] | None = None) -> bool:
+        if start is None and end is None:
+            return self.readFile(fileName, isFull=True)
+
+        def _rangeTime(value):
+            if value is None:
+                return None
+            parsed = pd.to_datetime(value)
+            if pd.isna(parsed):
+                return None
+            if getattr(parsed, 'tzinfo', None) is not None:
+                parsed = parsed.tz_convert('UTC').tz_localize(None)
+            return parsed - pd.Timedelta(hours=utc_now()) if isinstance(value, str) else parsed
+
+        startTime, endTime = _rangeTime(start), _rangeTime(end)
+        cleanName = fileName[:-8] if fileName.endswith('.parquet') else fileName
+        pattern = os.path.join(glob.escape(g_config.fils('marketsPath')), '[0-9][0-9][0-9][0-9]',
+                               glob.escape(cleanName) + '.parquet')
+        filePaths = [(int(os.path.basename(os.path.dirname(path))), path) for path in glob.glob(pattern)]
+        filePaths = [(year, path) for year, path in filePaths
+                     if (startTime is None or year >= startTime.year)
+                     and (endTime is None or year <= endTime.year)]
+        if columns is not None and self._timeCol not in columns:
+            columns = [self._timeCol, *columns]
+        frames = []
+        for _, path in sorted(filePaths):
+            frame = self._readParquet(path, columns)
+            if frame is None or frame.empty:
+                continue
+            frame = self._normalizeFrame(frame)
+            if self._timeCol not in frame.columns:
+                continue
+            if startTime is not None:
+                frame = frame[frame[self._timeCol] >= startTime]
+            if endTime is not None:
+                frame = frame[frame[self._timeCol] <= endTime]
+            if not frame.empty:
+                frames.append(frame)
         if not frames:
             return False
         self.format(frames, style='concat')

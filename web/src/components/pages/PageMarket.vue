@@ -1,57 +1,106 @@
 <script setup lang="ts">
 import {
   computed,
+  nextTick,
   onActivated,
+  onDeactivated,
   onMounted,
   onUnmounted,
   ref,
   shallowRef,
+  watch,
 } from "vue";
 import * as echarts from "echarts";
 import LightweightChart from "../../utils/LightweightChart.vue";
 import { eMsg, type CandlestickData } from "../../types";
 import { postMessage } from "../../utils/common";
-import { filterByRange, resampleKline, type KlinePeriod } from "../../utils/kline";
+import {
+  barTimeSeconds,
+  fixedPeriodSeconds,
+  type KlinePeriod,
+} from "../../utils/kline";
+import type {
+  DepthGrid,
+  HeatCell,
+  LiqGrid,
+} from "../../utils/heatmapPrimitive";
+
+const YEAR_SECONDS = 365 * 86400;
+const LATEST_POLL_MS = 60 * 1000;
+const HEAT_RETRY_MS = 2 * 1000;
+const HEAT_RETRY_MAX = 20;
+const MAX_LATEST_GAP_SECONDS = 3600;
+const INITIAL_VISIBLE_BARS = 576;
+const GRID_BUCKETS = 800;
+const GRID_DEBOUNCE_MS = 250;
+const GRID_MOVE_RATIO = 0.08;
+// 初始价格轴包含最近价 ±4% 内的清算档位, 让热力带和 K 线同时可见
+const LIQ_PRICE_SPAN = 0.04;
+const VISIBLE_DEBOUNCE_MS = 120;
+const OLDER_COOLDOWN_MS = 300;
+
+interface MarketResponse {
+  kLine?: unknown;
+  start?: number | null;
+  end?: number | null;
+  hasMore?: boolean;
+  depth?: unknown;
+  liq?: unknown;
+  grid?: boolean;
+  heatEnd?: number | null;
+  heatUpdated?: boolean;
+}
+
+interface VisibleRangePayload {
+  from: number;
+  to: number;
+  timeFrom: number;
+  timeTo: number;
+}
 
 const coins = ref<string[]>([]);
 const selectedCoin = ref("");
-const startDate = ref("");
-const endDate = ref("");
 const period = ref<KlinePeriod>("5m");
 const allKline = shallowRef<CandlestickData[]>([]);
-const periodKline = computed(() => resampleKline(allKline.value, period.value));
-const klineData = computed<CandlestickData[]>(() =>
-  filterByRange(
-    periodKline.value,
-    startDate.value,
-    endDate.value,
-    period.value,
-  ),
-);
-const isLoading = ref(false);
+const hasMore = ref(false);
+const isBusy = ref(false);
+const isLoadingCoins = ref(false);
+const busyTitle = ref("");
+const busyHint = ref("");
 const loadError = ref("");
+const flowHint = ref("");
+const showDepth = ref(true);
+const showLiq = ref(true);
+const depthGrid = shallowRef<DepthGrid | null>(null);
+const liqGrid = shallowRef<LiqGrid | null>(null);
+const chartRef = ref<InstanceType<typeof LightweightChart> | null>(null);
+let loadToken = 0;
+let latestTimer: number | null = null;
+let latestRetryTimer: number | null = null;
+let lastHeatEnd = 0;
+let heatRetryLeft = 0;
+let visibleTimer: number | null = null;
+let gridTimer: number | null = null;
+let gridToken = 0;
+let lastGridRange: { from: number; to: number } | null = null;
+let lastOlderAt = 0;
+
 const marketTitle = computed(() => selectedCoin.value || "K线");
 const periodLabel = computed(() =>
   period.value === "1M" ? "month" : period.value,
 );
-const dateLabel = computed(() => {
-  if (startDate.value && endDate.value)
-    return `${startDate.value} ~ ${endDate.value}`;
-  if (startDate.value) return `${startDate.value} 起`;
-  if (endDate.value) return `至 ${endDate.value}`;
-  return "全部历史";
-});
 const klineSummary = computed(() => {
-  if (!selectedCoin.value) return "请选择币种和日期";
-  return `${dateLabel.value} · ${periodLabel.value} · ${klineData.value.length} 根`;
+  if (!selectedCoin.value) return "请选择币种";
+  const bars = allKline.value;
+  const first = bars[0];
+  const last = bars[bars.length - 1];
+  if (!first || !last) return `${periodLabel.value} · 暂无数据`;
+  return `${periodLabel.value} · 已加载 ${bars.length} 根 · ${formatBarTime(first)} ~ ${formatBarTime(last)}`;
 });
 
 const fearGreedValue = ref(50);
 const fearGreedChart = ref<HTMLDivElement | null>(null);
 let echartsInstance: echarts.ECharts | null = null;
-let loadToken = 0;
-let cachedCoin = "";
-let cachedKline: CandlestickData[] = [];
 
 function toNumber(value: unknown): number | null {
   if (value === null || value === undefined || value === "") return null;
@@ -59,9 +108,24 @@ function toNumber(value: unknown): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
+function isValidNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function hasFlowValue(bar: CandlestickData): boolean {
+  return isValidNumber(bar.oi) || isValidNumber(bar.cvd);
+}
+
+function formatBarTime(bar: CandlestickData): string {
+  const seconds = barTimeSeconds(bar.time);
+  if (seconds === null) return "-";
+  const date = new Date(seconds * 1000);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 function normalizeKlineRows(rows: unknown): CandlestickData[] {
   if (!Array.isArray(rows)) return [];
-
   const result: CandlestickData[] = [];
   rows.forEach((row) => {
     const item = row as Record<string, unknown>;
@@ -89,13 +153,242 @@ function normalizeKlineRows(rows: unknown): CandlestickData[] {
     if (volume !== null) bar.volume = volume;
     const fundingBps = toNumber(item.funding_bps ?? item.fundingBps);
     if (fundingBps !== null) bar.fundingBps = fundingBps;
+    const oi = toNumber(item.oi);
+    if (oi !== null) bar.oi = oi;
+    const cvd = toNumber(item.cvd);
+    if (cvd !== null) bar.cvd = cvd;
     result.push(bar);
   });
   return result;
 }
 
+function normalizeCells(raw: unknown, clampToOne = true): HeatCell[] {
+  if (!Array.isArray(raw)) return [];
+  const cells: HeatCell[] = [];
+  raw.forEach((entry) => {
+    if (!Array.isArray(entry) || entry.length < 3) return;
+    const time = toNumber(entry[0]);
+    const row = toNumber(entry[1]);
+    const value = toNumber(entry[2]);
+    if (time === null || row === null || value === null || value <= 0) return;
+    cells.push([Math.floor(time), Math.floor(row), clampToOne ? Math.min(value, 1) : value]);
+  });
+  return cells;
+}
+
+function normalizeDepth(raw: unknown): DepthGrid | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const start = toNumber(item.start);
+  const end = toNumber(item.end);
+  const step = toNumber(item.step);
+  const priceMin = toNumber(item.priceMin);
+  const rows = toNumber(item.rows);
+  if (
+    start === null ||
+    end === null ||
+    step === null ||
+    priceMin === null ||
+    rows === null
+  )
+    return null;
+  if (step <= 0 || rows <= 0 || end <= start) return null;
+  const rowCount = Math.floor(rows);
+  const bid = normalizeCells(item.bid).filter((cell) => cell[1] < rowCount);
+  const ask = normalizeCells(item.ask).filter((cell) => cell[1] < rowCount);
+  if (!bid.length && !ask.length) return null;
+  return {
+    start,
+    end,
+    step,
+    priceMin,
+    rows: rowCount,
+    interval: toNumber(item.interval) ?? 300,
+    bid,
+    ask,
+  };
+}
+
+function normalizeLiq(raw: unknown): LiqGrid | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const start = toNumber(item.start);
+  const end = toNumber(item.end);
+  const step = toNumber(item.step);
+  const priceMin = toNumber(item.priceMin);
+  const rows = toNumber(item.rows);
+  const interval = toNumber(item.interval);
+  const max = toNumber(item.max);
+  if (
+    start === null ||
+    end === null ||
+    step === null ||
+    priceMin === null ||
+    rows === null ||
+    interval === null ||
+    max === null
+  )
+    return null;
+  if (step <= 0 || rows <= 0 || end <= start || interval <= 0 || max <= 0) return null;
+  const rowCount = Math.floor(rows);
+  const cells = normalizeCells(item.cells, false).filter((cell) => cell[1] < rowCount);
+  if (!cells.length) return null;
+  return {
+    start,
+    end,
+    step,
+    priceMin,
+    rows: rowCount,
+    interval,
+    max,
+    cells,
+  };
+}
+
+function alignCvd(
+  rows: CandlestickData[],
+  boundaryTime: number,
+  anchorCvd: number | null | undefined,
+): CandlestickData[] {
+  if (!isValidNumber(anchorCvd)) return rows;
+  const boundary = rows.find(
+    (bar) => barTimeSeconds(bar.time) === boundaryTime,
+  );
+  if (!boundary || !isValidNumber(boundary.cvd)) return rows;
+  const offset = anchorCvd - boundary.cvd;
+  if (offset === 0) return rows;
+  return rows.map((bar) =>
+    isValidNumber(bar.cvd) ? { ...bar, cvd: bar.cvd + offset } : bar,
+  );
+}
+
+function refreshFlowHint(bars: CandlestickData[]): void {
+  flowHint.value = bars.some(hasFlowValue) ? "" : "无 OrderFlow 数据";
+}
+
+// 显示清算热力时, 让初始价格轴同时容纳可见K线和最近价 ±4% 内的清算档位
+function fitLiqPriceRange(): void {
+  const bars = allKline.value;
+  const range = chartRef.value?.visibleTimeRange();
+  if (!bars.length || !range) return;
+  let last: CandlestickData | null = null;
+  let from = Infinity;
+  let to = -Infinity;
+  for (const bar of bars) {
+    const seconds = barTimeSeconds(bar.time);
+    if (seconds === null || seconds < range.from || seconds > range.to) continue;
+    last = bar;
+    from = Math.min(from, bar.low);
+    to = Math.max(to, bar.high);
+  }
+  if (!last) return;
+  const grid = liqGrid.value;
+  if (grid) {
+    const low = last.close * (1 - LIQ_PRICE_SPAN);
+    const high = last.close * (1 + LIQ_PRICE_SPAN);
+    for (const [, row] of grid.cells) {
+      const price = grid.priceMin + row * grid.step;
+      if (price < low || price > high) continue;
+      from = Math.min(from, price);
+      to = Math.max(to, price);
+    }
+  }
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return;
+  const pad = (to - from) * 0.04;
+  chartRef.value?.setPriceRange({ from: from - pad, to: to + pad });
+}
+
+function beginBusy(title: string, hint: string): void {
+  busyTitle.value = title;
+  busyHint.value = hint;
+  isBusy.value = true;
+}
+
+function endBusy(): void {
+  isBusy.value = false;
+}
+
+function resetGrid(): void {
+  gridToken += 1;
+  lastGridRange = null;
+  lastHeatEnd = 0;
+  heatRetryLeft = 0;
+  if (latestRetryTimer !== null) {
+    window.clearTimeout(latestRetryTimer);
+    latestRetryTimer = null;
+  }
+  liqGrid.value = null;
+  depthGrid.value = null;
+  chartRef.value?.applyLiqHeatmap(null);
+  chartRef.value?.applyDepthHeatmap(null);
+}
+
+function applyLiqPayload(raw: unknown): void {
+  const grid = normalizeLiq(raw);
+  liqGrid.value = grid;
+  chartRef.value?.applyLiqHeatmap(showLiq.value ? grid : null);
+}
+
+function applyDepthPayload(raw: unknown): void {
+  const grid = normalizeDepth(raw);
+  depthGrid.value = grid;
+  chartRef.value?.applyDepthHeatmap(showDepth.value ? grid : null);
+}
+
+function periodSeconds(): number {
+  return fixedPeriodSeconds[period.value] || 30 * 86400;
+}
+
+function lastBarsTimeRange(): { from: number; to: number } | null {
+  const bars = allKline.value;
+  if (!bars.length) return null;
+  const firstIndex = Math.max(bars.length - INITIAL_VISIBLE_BARS, 0);
+  const from = barTimeSeconds(bars[firstIndex]!.time);
+  const to = barTimeSeconds(bars[bars.length - 1]!.time);
+  if (from === null || to === null || to <= from) return null;
+  return { from, to: to + periodSeconds() };
+}
+
+// 按图表当前可见时间窗取热力网格(列宽随区间自适应), 平移/缩放后重新取
+async function requestGrid(range?: { from: number; to: number }): Promise<void> {
+  const coin = selectedCoin.value;
+  if (!coin) return;
+  const visible = range ?? chartRef.value?.visibleTimeRange() ?? lastBarsTimeRange();
+  if (!visible) return;
+  const from = Math.floor(visible.from);
+  // 可见区右端是最后一根 bar 的起点, 补一个周期, 保证最后一根 bar 也被热力覆盖
+  const to = Math.ceil(visible.to + periodSeconds());
+  if (to - from < 60) return;
+  const token = ++gridToken;
+  // 记录的是"可见区"范围(不含补的周期), 供 handleVisibleRange 比较是否需要重取
+  lastGridRange = { from, to: Math.ceil(visible.to) };
+  try {
+    const response = await postMessage(eMsg.ePage_k, coin, {
+      grid: { start: from, end: to, buckets: GRID_BUCKETS },
+    });
+    if (token !== gridToken || coin !== selectedCoin.value) return;
+    const payload = (response.received?.args ?? {}) as MarketResponse;
+    if (payload.grid !== true) return;
+    const heatEnd = toNumber(payload.heatEnd);
+    if (heatEnd !== null) lastHeatEnd = heatEnd;
+    applyLiqPayload(payload.liq);
+    applyDepthPayload(payload.depth);
+  } catch (error) {
+    console.error("热力网格加载失败", error);
+  }
+}
+
+function scheduleGridRefresh(delay = GRID_DEBOUNCE_MS): void {
+  if (gridTimer !== null) window.clearTimeout(gridTimer);
+  gridTimer = window.setTimeout(() => {
+    gridTimer = null;
+    void requestGrid();
+  }, delay);
+}
+
 async function loadCoins(): Promise<void> {
-  isLoading.value = true;
+  if (isLoadingCoins.value) return;
+  isLoadingCoins.value = true;
   loadError.value = "";
   try {
     const response = await postMessage(eMsg.ePage_k);
@@ -108,60 +401,210 @@ async function loadCoins(): Promise<void> {
     loadError.value = "币种列表加载失败";
     coins.value = [];
   } finally {
-    isLoading.value = false;
+    isLoadingCoins.value = false;
   }
 }
 
-async function loadKline(): Promise<void> {
+async function loadMarket(coin: string): Promise<void> {
+  if (!coin) return;
   const token = ++loadToken;
-  const coin = selectedCoin.value;
   allKline.value = [];
+  hasMore.value = false;
+  resetGrid();
   loadError.value = "";
-  if (!coin) {
-    isLoading.value = false;
-    return;
-  }
-
-  if (coin === cachedCoin && cachedKline.length) {
-    allKline.value = cachedKline;
-    isLoading.value = false;
-    return;
-  }
-  if (coin !== cachedCoin) {
-    cachedCoin = "";
-    cachedKline = [];
-  }
-
-  isLoading.value = true;
+  flowHint.value = "";
+  beginBusy("正在加载 K 线…", "最近一年 · 5m 原始数据（首次需补齐历史）");
   try {
     const response = await postMessage(eMsg.ePage_k, coin);
     if (token !== loadToken) return;
-    const rows = normalizeKlineRows(response.received?.args);
-    cachedCoin = coin;
-    cachedKline = rows;
-    allKline.value = rows;
+    const payload = (response.received?.args ?? {}) as MarketResponse;
+    const bars = normalizeKlineRows(payload.kLine);
+    if (!bars.length) {
+      loadError.value = "暂无 K 线数据";
+      return;
+    }
+    allKline.value = bars;
+    hasMore.value = payload.hasMore === true;
+    refreshFlowHint(bars);
+    await nextTick();
+    chartRef.value?.scrollToLast(INITIAL_VISIBLE_BARS, true);
+    await requestGrid();
+    fitLiqPriceRange();
   } catch (error) {
     if (token !== loadToken) return;
-    console.error("K线加载失败", error);
-    loadError.value = "K线加载失败";
-    allKline.value = [];
+    console.error("行情加载失败", error);
+    loadError.value = "K 线加载失败";
   } finally {
-    if (token === loadToken) isLoading.value = false;
+    if (token === loadToken) endBusy();
   }
 }
 
-function resetMarket(): void {
-  loadToken += 1;
-  coins.value = [];
-  selectedCoin.value = "";
-  startDate.value = "";
-  endDate.value = "";
-  period.value = "5m";
-  allKline.value = [];
-  isLoading.value = false;
-  loadError.value = "";
-  void loadCoins();
+async function loadOlder(): Promise<void> {
+  const coin = selectedCoin.value;
+  const first = allKline.value[0];
+  if (!coin || !first || !hasMore.value || isBusy.value) return;
+  const firstTime = barTimeSeconds(first.time);
+  if (firstTime === null) return;
+  lastOlderAt = Date.now();
+  const token = ++loadToken;
+  beginBusy("正在加载历史 K 线…", "向前一年");
+  try {
+    const response = await postMessage(eMsg.ePage_k, coin, {
+      start: firstTime - YEAR_SECONDS,
+      end: firstTime,
+    });
+    if (token !== loadToken) return;
+    const payload = (response.received?.args ?? {}) as MarketResponse;
+    const rows = normalizeKlineRows(payload.kLine);
+    if (!rows.length) {
+      hasMore.value = false;
+      return;
+    }
+    hasMore.value = payload.hasMore === true;
+    const aligned = alignCvd(rows, firstTime, first.cvd);
+    const older = aligned.filter(
+      (bar) => (barTimeSeconds(bar.time) ?? Infinity) < firstTime,
+    );
+    if (!older.length) {
+      hasMore.value = false;
+      return;
+    }
+    allKline.value = [...older, ...allKline.value];
+    refreshFlowHint(allKline.value);
+    await nextTick();
+    scheduleGridRefresh();
+  } catch (error) {
+    if (token !== loadToken) return;
+    console.error("历史 K 线加载失败", error);
+    loadError.value = "历史 K 线加载失败";
+  } finally {
+    if (token === loadToken) endBusy();
+  }
 }
+
+async function refreshLatest(fromRetry = false): Promise<void> {
+  const coin = selectedCoin.value;
+  const bars = allKline.value;
+  const last = bars[bars.length - 1];
+  if (!coin || !last || isBusy.value) return;
+  const lastTime = barTimeSeconds(last.time);
+  if (lastTime === null) return;
+  const token = loadToken;
+  if (!fromRetry) heatRetryLeft = HEAT_RETRY_MAX;
+  try {
+    const response = await postMessage(eMsg.ePage_k, coin, {
+      latest: true,
+      after: lastTime,
+      // 上次的1m热力写入时间: 后端未更新时立即返回 heatUpdated=false, 前端隔2s重试
+      heatAfter: lastHeatEnd,
+    });
+    if (token !== loadToken || coin !== selectedCoin.value) return;
+    const payload = (response.received?.args ?? {}) as MarketResponse;
+    const heatEnd = toNumber(payload.heatEnd);
+    const heatUpdated = payload.heatUpdated === true && heatEnd !== null;
+    if (heatUpdated) lastHeatEnd = heatEnd;
+    const rows = normalizeKlineRows(payload.kLine);
+    const firstRow = rows[0];
+    let appended = false;
+    if (firstRow) {
+      const firstTime = barTimeSeconds(firstRow.time);
+      if (firstTime !== null && firstTime - lastTime > MAX_LATEST_GAP_SECONDS) {
+        // 增量已跳到很新的位置, 说明页面停在旧数据上(首次加载曾回退旧文件), 整体重载最近一年
+        await loadMarket(coin);
+        return;
+      }
+      const anchor = rows.find((bar) => barTimeSeconds(bar.time) === lastTime);
+      const aligned = alignCvd(rows, lastTime, last.cvd);
+      const next = aligned.filter(
+        (bar) => (barTimeSeconds(bar.time) ?? -Infinity) > lastTime,
+      );
+      if (next.length) {
+        allKline.value = [...bars, ...next];
+        refreshFlowHint(allKline.value);
+        appended = true;
+      } else if (anchor) {
+        refreshFlowHint(bars);
+      }
+    }
+    if (appended) {
+      scheduleGridRefresh();
+    } else if (heatUpdated) {
+      // 后端1m热力已写入新一分钟后才取网格; 看历史区间时不必每分钟重算
+      if (isNearLive()) scheduleGridRefresh();
+    } else if (heatEnd !== null) {
+      // 后端已有1m热力数据但当前分钟还没写完: 2s后重试; 完全没有热力数据时等下个周期
+      scheduleHeatRetry();
+    }
+  } catch (error) {
+    console.error("行情刷新失败", error);
+  }
+}
+
+function scheduleHeatRetry(): void {
+  if (heatRetryLeft <= 0) return;
+  heatRetryLeft -= 1;
+  if (latestRetryTimer !== null) window.clearTimeout(latestRetryTimer);
+  latestRetryTimer = window.setTimeout(() => {
+    latestRetryTimer = null;
+    void refreshLatest(true);
+  }, HEAT_RETRY_MS);
+}
+
+// 图表右端贴近最新K线时才跟随1m热力刷新, 翻看历史时保留原图
+function isNearLive(): boolean {
+  const range = chartRef.value?.visibleTimeRange();
+  const bars = allKline.value;
+  const lastBar = bars[bars.length - 1];
+  if (!range || !lastBar) return true;
+  const lastTime = barTimeSeconds(lastBar.time);
+  if (lastTime === null) return true;
+  return range.to + periodSeconds() * 2 >= lastTime;
+}
+
+function handleVisibleRange(payload: VisibleRangePayload): void {
+  if (!isBusy.value && selectedCoin.value) {
+    const span = Math.max(payload.timeTo - payload.timeFrom, 1);
+    const moved = lastGridRange === null
+      || Math.abs(payload.timeFrom - lastGridRange.from) > span * GRID_MOVE_RATIO
+      || Math.abs(payload.timeTo - lastGridRange.to) > span * GRID_MOVE_RATIO;
+    if (moved) scheduleGridRefresh();
+  }
+  if (visibleTimer !== null) window.clearTimeout(visibleTimer);
+  visibleTimer = window.setTimeout(() => {
+    visibleTimer = null;
+    if (payload.from > 2 || !hasMore.value || isBusy.value) return;
+    if (Date.now() - lastOlderAt < OLDER_COOLDOWN_MS) return;
+    void loadOlder();
+  }, VISIBLE_DEBOUNCE_MS);
+}
+
+function startLatestPoll(): void {
+  stopLatestPoll();
+  latestTimer = window.setInterval(() => {
+    void refreshLatest();
+  }, LATEST_POLL_MS);
+}
+
+function stopLatestPoll(): void {
+  if (latestTimer !== null) {
+    window.clearInterval(latestTimer);
+    latestTimer = null;
+  }
+  if (latestRetryTimer !== null) {
+    window.clearTimeout(latestRetryTimer);
+    latestRetryTimer = null;
+  }
+}
+
+watch(showDepth, () => {
+  chartRef.value?.applyDepthHeatmap(showDepth.value ? depthGrid.value : null);
+});
+
+watch(showLiq, () => {
+  chartRef.value?.applyLiqHeatmap(showLiq.value ? liqGrid.value : null);
+  if (showLiq.value) fitLiqPriceRange();
+  else chartRef.value?.fitPriceToVisible();
+});
 
 // 获取恐慌贪婪指数颜色
 function getFearGreedColor(value: number): string {
@@ -239,15 +682,41 @@ function handleResize(): void {
   echartsInstance?.resize();
 }
 
-onActivated(resetMarket);
-
 onMounted(() => {
   fearGreedValue.value = Math.floor(Math.random() * 100);
   initFearGreedChart();
   window.addEventListener("resize", handleResize);
+  void loadCoins();
+  startLatestPoll();
+});
+
+onActivated(() => {
+  if (!coins.value.length) void loadCoins();
+  if (selectedCoin.value && allKline.value.length) {
+    void refreshLatest();
+    scheduleGridRefresh();
+  }
+  startLatestPoll();
+});
+
+onDeactivated(() => {
+  stopLatestPoll();
+  if (gridTimer !== null) {
+    window.clearTimeout(gridTimer);
+    gridTimer = null;
+  }
 });
 
 onUnmounted(() => {
+  stopLatestPoll();
+  if (visibleTimer !== null) {
+    window.clearTimeout(visibleTimer);
+    visibleTimer = null;
+  }
+  if (gridTimer !== null) {
+    window.clearTimeout(gridTimer);
+    gridTimer = null;
+  }
   window.removeEventListener("resize", handleResize);
   echartsInstance?.dispose();
   echartsInstance = null;
@@ -258,7 +727,7 @@ onUnmounted(() => {
   <div class="page-body flex flex-col">
     <div class="grid min-h-0 flex-1 gap-4 xl:grid-cols-3">
       <!-- K线图区域 -->
-      <section class="panel flex min-h-[460px] flex-col p-4 xl:col-span-2">
+      <section class="panel flex min-h-[560px] flex-col p-4 xl:col-span-2">
         <header class="mb-3 flex shrink-0 flex-col gap-2">
           <div class="flex items-start justify-between gap-3">
             <div>
@@ -268,7 +737,7 @@ onUnmounted(() => {
               <p class="mt-0.5 text-xs text-ink-soft">{{ klineSummary }}</p>
             </div>
             <span
-              v-if="isLoading"
+              v-if="isLoadingCoins"
               class="inline-flex items-center gap-1.5 rounded-full border border-paper-line bg-paper px-2.5 py-1 text-[11px] text-ink-soft"
             >
               <i class="ri-loader-4-line animate-spin text-xs"></i>
@@ -281,10 +750,16 @@ onUnmounted(() => {
               {{ loadError }}
             </span>
             <span
+              v-else-if="flowHint"
+              class="rounded-full border border-paper-line bg-paper px-2.5 py-1 text-[11px] text-ink-faint"
+            >
+              {{ flowHint }}
+            </span>
+            <span
               v-else
               class="rounded-full border border-paper-line bg-paper px-2.5 py-1 text-[11px] text-ink-soft"
             >
-              本地历史
+              已加载
             </span>
           </div>
 
@@ -292,8 +767,8 @@ onUnmounted(() => {
             <div class="relative min-w-40 max-w-64 flex-1">
               <select
                 v-model="selectedCoin"
-                @change="loadKline()"
-                :disabled="isLoading && !coins.length"
+                @change="loadMarket(selectedCoin)"
+                :disabled="isLoadingCoins && !coins.length"
                 title="选择币种"
                 class="w-full cursor-pointer appearance-none rounded-lg border border-paper-line bg-paper py-1.5 pl-3 pr-8 text-sm font-medium text-ink transition-all focus:border-transparent focus:outline-none focus:ring-2 focus:ring-indigo-400/40 disabled:cursor-not-allowed disabled:opacity-60"
               >
@@ -318,31 +793,48 @@ onUnmounted(() => {
                 />
               </svg>
             </div>
-            <input
-              v-model="startDate"
-              type="date"
-              :disabled="!selectedCoin"
-              :max="endDate || undefined"
-              title="开始日期"
-              class="rounded-lg border border-paper-line bg-paper px-3 py-1.5 text-sm text-ink transition-all focus:border-transparent focus:outline-none focus:ring-2 focus:ring-indigo-400/40 disabled:cursor-not-allowed disabled:opacity-60"
-            />
-            <span class="text-sm text-ink-faint">~</span>
-            <input
-              v-model="endDate"
-              type="date"
-              :disabled="!selectedCoin"
-              :min="startDate || undefined"
-              title="结束日期"
-              class="rounded-lg border border-paper-line bg-paper px-3 py-1.5 text-sm text-ink transition-all focus:border-transparent focus:outline-none focus:ring-2 focus:ring-indigo-400/40 disabled:cursor-not-allowed disabled:opacity-60"
-            />
+            <div class="ml-auto flex items-center gap-1.5">
+              <button
+                type="button"
+                title="显示/隐藏深度热力图"
+                class="rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors"
+                :class="
+                  showDepth
+                    ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+                    : 'border-paper-line bg-paper text-ink-soft hover:bg-paper-soft'
+                "
+                @click="showDepth = !showDepth"
+              >
+                深度热力
+              </button>
+              <button
+                type="button"
+                title="显示/隐藏清算热力图"
+                class="rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors"
+                :class="
+                  showLiq
+                    ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+                    : 'border-paper-line bg-paper text-ink-soft hover:bg-paper-soft'
+                "
+                @click="showLiq = !showLiq"
+              >
+                清算热力
+              </button>
+            </div>
           </div>
         </header>
-        <LightweightChart
-          v-model:period="period"
-          class="min-h-0 flex-1"
-          :data="klineData"
-          fill
-        />
+        <div class="flex min-h-0 flex-1">
+          <LightweightChart
+            ref="chartRef"
+            v-model:period="period"
+            class="min-h-0 flex-1"
+            :data="allKline"
+            :auto-price-range="false"
+            stream
+            @visible-range="handleVisibleRange"
+            fill
+          />
+        </div>
       </section>
 
       <!-- 恐慌贪婪指数 -->
@@ -399,6 +891,20 @@ onUnmounted(() => {
           </p>
         </div>
       </section>
+    </div>
+
+    <!-- 加载遮罩：首次/切币/翻年期间拦截全部点击 -->
+    <div
+      v-if="isBusy"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-ink/20 backdrop-blur-sm cursor-wait"
+    >
+      <div
+        class="flex flex-col items-center gap-2 rounded-xl border border-paper-line bg-paper-soft px-8 py-6 shadow-2xl"
+      >
+        <i class="ri-loader-4-line animate-spin text-2xl text-indigo-600"></i>
+        <p class="text-sm font-semibold text-ink">{{ busyTitle }}</p>
+        <p class="text-xs text-ink-faint">{{ busyHint }}</p>
+      </div>
     </div>
   </div>
 </template>

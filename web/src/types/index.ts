@@ -14,6 +14,8 @@ export interface CandlestickData {
   volume?: number
   vwap?: number | null
   fundingBps?: number | null
+  oi?: number | null
+  cvd?: number | null
 }
 
 // 策略

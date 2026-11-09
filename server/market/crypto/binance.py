@@ -237,6 +237,17 @@ class binance(baseExchange):
         api = self._ccxt.publicGetDepth if category == kSpot else self._ccxt.fapiPublicGetDepth
         return tryCatch(lambda: api(params=params))
 
+    # ── 实时持仓量 (1m 清算热力, 仅U本位合约; 历史OI接口最小5m) ──
+    def openInterest(self, symbol: str) -> float | None:
+        category, symbolInfo = self.coinInfo(symbol)
+        if category == kSpot or symbolInfo is None:
+            return None
+        try:
+            rawOi = self._ccxt.fapiPublicGetOpenInterest({'symbol': symbolInfo['id']})
+            return float(rawOi['openInterest'])
+        except (ccxt.BaseError, KeyError, TypeError, ValueError):
+            return None
+
     # ── 监听合约实时强平流 (支撑清算Heatmap) ──
     async def watchLiquidations(self, symbols: list[str]) -> list[dict]:
         symbolMap: dict[str, str] = {}
@@ -255,11 +266,10 @@ class binance(baseExchange):
             origSym = symbolMap.get(item.get('symbol'))
             if not origSym:
                 continue
-            info = item.get('info', {})
-            oData = info.get('o', info)
-            side = str(oData.get('S') or item.get('side') or '').upper()
-            qty = float(oData.get('q') or item.get('amount') or 0.0)
-            price = float(oData.get('ap') or oData.get('p') or item.get('price') or 0.0)
+            # ccxt 已解析出 side/contracts/price; item['info']['o'] 是订单类型字符串("LIMIT"), 不是订单对象
+            side = str(item.get('side') or '').upper()
+            qty = float(item.get('contracts') or item.get('amount') or 0.0)
+            price = float(item.get('price') or 0.0)
             # 强平单 direction: SELL代表多头被强平卖出, BUY代表空头被强平买入
             results.append({
                 'symbol': origSym,

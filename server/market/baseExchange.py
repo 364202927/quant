@@ -189,7 +189,77 @@ class baseExchange:
         return self._paginateFetch(self._marketKline, symbol, seTime, timeframe, limit)
 
     def getOiHist(self, symbol: str, seTime: list, timeframe: str = '5m', limit: int = 0) -> pd.DataFrame | None:
-        return self._paginateFetch(self._marketOi, symbol, seTime, timeframe, limit)
+        # 币安OI接口返回区间内最新limit条, 需按endTime向过去翻页; 无区间/指定limit时保持单页
+        if limit or not seTime or len(seTime) < 2:
+            return self._paginateFetch(self._marketOi, symbol, seTime, timeframe, limit)
+        beginMs = _utcMs(seTime[0])
+        endMs = _utcMs(seTime[1])
+        pageLimit = 500
+        frames: list[pd.DataFrame] = []
+        cursor = endMs
+        while True:
+            page = self._marketOi(symbol, beginMs, cursor, timeframe, pageLimit)
+            if page is None or page.empty:
+                break
+            frames.append(page)
+            firstMs = int(pd.Timestamp(page.iloc[0]['candle_begin_time']).value // 10 ** 6)
+            if firstMs <= beginMs:
+                break
+            nextEnd = firstMs - 1
+            if nextEnd >= cursor:
+                break
+            cursor = nextEnd
+            if len(page) < pageLimit:
+                break
+        if not frames:
+            return None
+        merged = (pd.concat(frames, ignore_index=True)
+                  .drop_duplicates(subset=['candle_begin_time'], keep='last')
+                  .sort_values('candle_begin_time').reset_index(drop=True))
+        return merged[merged['candle_begin_time'] >= pd.to_datetime(beginMs, unit='ms')].reset_index(drop=True)
+
+    # 资金费率历史: 返回 candle_begin_time/funding_bps, 现货返回None; 按since分页拉取
+    def fundingHistory(self, symbol: str, seTime: list | None = None, limit: int = 0) -> pd.DataFrame | None:
+        category, symbolInfo = self.coinInfo(symbol)
+        if symbolInfo is None or category == kSpot or not hasattr(self._ccxt, 'fetch_funding_rate_history'):
+            return None
+        beginMs = _utcMs(seTime[0]) if seTime and len(seTime) > 0 else None
+        endMs = _utcMs(seTime[1]) if seTime and len(seTime) > 1 else None
+        pageLimit = limit or 1000
+        rows: list[dict] = []
+        cursor = beginMs
+        while True:
+            page = self._ccxt.fetch_funding_rate_history(symbolInfo['symbol'], cursor, pageLimit)
+            if not page:
+                break
+            rows.extend(page)
+            lastMs = int(page[-1]['timestamp'])
+            if endMs is not None and lastMs >= endMs:
+                break
+            nextCursor = lastMs + 1
+            if cursor is not None and nextCursor <= cursor:
+                break
+            cursor = nextCursor
+            if len(page) < pageLimit:
+                break
+        if not rows:
+            return None
+        frame = pd.DataFrame(
+            [(int(row['timestamp']), float(row['fundingRate']) * 1e4)
+             for row in rows if row.get('timestamp') is not None and row.get('fundingRate') is not None],
+            columns=['candle_begin_time', 'funding_bps']
+        )
+        if frame.empty:
+            return None
+        frame['candle_begin_time'] = (pd.to_datetime(frame['candle_begin_time'], unit='ms', utc=True)
+                                      .dt.tz_localize(None).dt.floor('5min'))
+        if endMs is not None:
+            # 结算时间可能比区间末端晚几毫秒, 放宽5分钟避免漏掉末端结算
+            frame = frame[frame['candle_begin_time'] <= pd.to_datetime(endMs, unit='ms') + pd.Timedelta(minutes=5)]
+        if beginMs is not None:
+            frame = frame[frame['candle_begin_time'] >= pd.to_datetime(beginMs, unit='ms')]
+        return (frame.drop_duplicates('candle_begin_time', keep='last')
+                .sort_values('candle_begin_time').reset_index(drop=True))
 
     def order(self, typeState: str, symbol: str, totelPrice, amount: float, price: float | None = None,
               isMarket=False, inForce='GTC', posSide: str | None = None, lv: int = 1, clientOrderId: str | None = None):
@@ -399,6 +469,7 @@ class baseExchange:
 
     def orderBook(self, symbol: str, limit: int = 5): pass
     def depth(self, symbol: str, limit: int = 500): pass
+    def openInterest(self, symbol: str) -> float | None: pass
     def tickers(self, symbol: str): pass
     def marketTrades(self, symbol: str, limit: int = 500): pass
     def findOrder(self, symbol: str, orderId: str = '', isPos=True, isOpen=False): pass

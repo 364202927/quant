@@ -37,12 +37,21 @@ class kLine(baseIndicators):
             self._pd = candles
         return candles
 
+    async def getFunding(self, symbol: str, seTime: list) -> pdData:
+        request = evtReturn(kEvt_Market, 'storageSubscribe', eMarketId['gcFunding'], self._exName, symbol, seTime)
+        if request is None:
+            raise RuntimeError('资金费率服务未启动')
+        return await request
+
     def historyCandles(self, symbol: str, seTime: list | None = None,timeFrame: str = '5m', cover: bool = False) -> pdData:
         if not self._exName:
             raise ValueError("请先通过 delimit 设置交易所名称")
         fileName = f"{self._exName}_{symbol}"
         fullPd = pdData(head=kKlineHead)
-        if not fullPd.readFile(fileName, True):
+        if seTime:
+            if not fullPd.readRange(fileName, seTime[0], seTime[1] if len(seTime) > 1 else None):
+                return fullPd
+        elif not fullPd.readFile(fileName, True):
             return fullPd
         if seTime or timeFrame != '5m':
             sampledDf = fullPd.resample(timeFrame, seTime, offsetUtc=False)

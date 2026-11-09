@@ -13,6 +13,18 @@ export const periodOptions: { value: KlinePeriod; label: string }[] = [
   { value: '1M', label: 'month' },
 ]
 
+// 流动性阈值(清算热力显示下限): 短周期看细节, 长周期只保留强档
+export const liqThresholdByPeriod: Record<KlinePeriod, number> = {
+  '5m': 0.2,
+  '15m': 0.2,
+  '30m': 0.2,
+  '1h': 0.2,
+  '4h': 0.5,
+  '1d': 0.5,
+  '1w': 0.8,
+  '1M': 0.8,
+}
+
 export const fixedPeriodSeconds: Record<KlinePeriod, number> = {
   '5m': 300,
   '15m': 900,
@@ -45,14 +57,6 @@ export function bucketStart(seconds: number, period: KlinePeriod): number {
   return Math.floor(seconds / step) * step
 }
 
-export function nextBucketStart(start: number, period: KlinePeriod): number {
-  if (period === '1M') {
-    const date = new Date(start * 1000)
-    return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) / 1000
-  }
-  return start + fixedPeriodSeconds[period]
-}
-
 // end 用于只聚合前 N 根（模拟回放按已揭示范围重采样）；默认全量
 export function resampleKline(
   bars: CandlestickData[],
@@ -81,6 +85,8 @@ export function resampleKline(
         close: bar.close,
         volume: bar.volume,
         fundingBps: bar.fundingBps,
+        oi: bar.oi,
+        cvd: bar.cvd,
       }
       continue
     }
@@ -91,36 +97,13 @@ export function resampleKline(
       current.volume = (current.volume ?? 0) + bar.volume
     if (bar.fundingBps !== undefined)
       current.fundingBps = bar.fundingBps
+    if (bar.oi !== undefined)
+      current.oi = bar.oi
+    if (bar.cvd !== undefined)
+      current.cvd = bar.cvd
   }
   if (current) result.push(current)
   return result
-}
-
-// 保留与起止日期有交集的周期 K 线，任一端为空表示该侧不限；周期 > 1d 时取包含该区间的周/月 K 线
-export function filterByRange(
-  bars: CandlestickData[],
-  start: string,
-  end: string,
-  period: KlinePeriod,
-): CandlestickData[] {
-  if (!start && !end) return bars
-  const rangeStart = start
-    ? Date.parse(`${start}T00:00:00Z`) / 1000
-    : -Infinity
-  const rangeEnd = end
-    ? Date.parse(`${end}T00:00:00Z`) / 1000 + 86400
-    : Infinity
-  if (Number.isNaN(rangeStart) || Number.isNaN(rangeEnd)) return bars
-
-  return bars.filter((bar, index) => {
-    const barStart = barTimeSeconds(bar.time)
-    if (barStart === null) return false
-    const next = bars[index + 1]
-    const barEnd = next
-      ? barTimeSeconds(next.time)
-      : nextBucketStart(barStart, period)
-    return barStart < rangeEnd && (barEnd ?? barStart + 1) > rangeStart
-  })
 }
 
 // 返回时间严格小于 time 的 K 线根数（bars 按时间升序）
