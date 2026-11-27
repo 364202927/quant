@@ -12,6 +12,7 @@ import numpy as np
 # 协程/线程监控开关: fasle零额外开销
 kMonitorEnable = True
 kMonitorSlowSec = 5.0
+kQueueMinSec = 60  # >=该秒数的周期走排队通道(大周期先触发并等其完成)
 isTry = False #全局tryCatch,方便使用捕抓崩溃
 
 def publicIp():
@@ -52,6 +53,10 @@ def evtFire(strEvt, *args):
 def evtReturn(strEvt: object, targetName: str, *args: object) -> Any:
     responses = dispatcher.send(signal=_evtTargetSignal(strEvt, targetName), sender=strEvt, args=args)
     return next((r for _, r in responses if r is not None and r is not False), None)
+# 发送消息 - 返回全部有效响应(定时器据此等待各策略的异步回调)
+def evtFireAll(strEvt, *args):
+    responses = dispatcher.send(signal=strEvt, sender=strEvt, args=args)
+    return [r for _, r in responses if r is not None and r is not False]
 # 发送消息 - 无返回值版本,单个receiver抛异常不影响其余receiver, 必须在事件循环线程内调用: 所有evtProcess都是纯内存操作,丢线程池会让storage状态被多线程读写并打乱事件顺序
 def evtFireAsync(strEvt, *args):
     for receiver in list(dispatcher.getAllReceivers(sender=dispatcher.Any, signal=strEvt)):

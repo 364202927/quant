@@ -3,7 +3,7 @@ import asyncio
 import inspect
 import traceback
 from typing import Any
-from server.utils import warn,switch, evtConnect, evtFire, kEvt_GetTime, kEvt_Time, generateId, require,eTimeTs,timeFrame2Float,spawnTask
+from server.utils import warn,switch, evtConnect, evtFire, kEvt_GetTime, kEvt_Time, generateId, require,eTimeTs,timeFrame2Float,spawnTask,kQueueMinSec
 kStrategyFile = 'server.strategy.'
 
 class taskHandle(metaclass=abc.ABCMeta):
@@ -110,13 +110,15 @@ class task:
         fnName = 'update_' + timeName
         updateFn = getattr(self.__handle, fnName, None)
         if inspect.iscoroutinefunction(processFn) or inspect.iscoroutinefunction(updateFn):
-            if self.__eventTask is not None and not self.__eventTask.done():
+            prev = self.__eventTask
+            isQueued = time >= kQueueMinSec  # 排队通道(>=1m)的事件由定时器保证大周期先完成,这里不能被在途的快通道回调顶掉
+            if prev is not None and not prev.done() and not isQueued:
                 warn(f"[task:{self.get('className')}] 上一次异步回调尚未完成,跳过: {timeKey}")
                 return True
             self.__eventTask = spawnTask(
-                self._runAsyncEvent(processFn, updateFn, tabId, timeKey),
+                self._runAsyncEvent(processFn, updateFn, tabId, timeKey, prev if isQueued else None),
                 name=f"strategy:{self.get('className')}:{timeKey}")
-            return True
+            return self.__eventTask  # 返回task: 定时器排队通道据此等待本次回调完成,再触发下一个(更小)周期
         #全时间回调接收，如返回true不再触发其余时间绑定
         if callable(processFn) and processFn(tabId, timeKey):
             return True
@@ -128,8 +130,10 @@ class task:
             self.__handle.evtTime(timeKey)
             return True
 
-    async def _runAsyncEvent(self, processFn: Any, updateFn: Any,tabId: object, timeKey: str) -> None:
+    async def _runAsyncEvent(self, processFn: Any, updateFn: Any,tabId: object, timeKey: str, prevTask: asyncio.Task | None = None) -> None:
         try:
+            if prevTask is not None and not prevTask.done():
+                await asyncio.wait({prevTask})  # 等在途回调结束再执行,保证同一策略的回调不并发
             if callable(processFn):
                 result = processFn(tabId, timeKey)
                 if inspect.isawaitable(result):
