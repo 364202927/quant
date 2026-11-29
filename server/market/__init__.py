@@ -4,12 +4,16 @@ from typing import TypedDict
 kPm = 'PortfolioMargin'  # 统一账号
 kSpot, kSwap, kCancel, kClose = 'spot', 'swap', 'cancel', 'close'
 kBuy, kSell, kFind = 'buy', 'sell', 'find'
-kMarket, kLimit = 'MARKET', 'LIMIT'
+kMarket, kLimit, kStopMarket = 'MARKET', 'LIMIT', 'STOP_MARKET'
 kFuture, kDelivery = 'future', 'delivery'
 kLong, kShort = 'LONG', 'SHORT'
 
 # 标准表头定义
 kKlineHead = ("candle_begin_time", "open", "high", "low", "close", "vol")
+kFullKlineHead = (
+    "candle_begin_time", "open", "high", "low", "close", "vol",
+    "quote_vol", "taker_buy_vol", "taker_buy_quote_vol"
+)
 kOfHead = (
     "candle_begin_time", "quote_vol", "taker_buy_vol", "taker_buy_quote_vol",
     "oi", "oi_val", "liq_long_vol", "liq_short_vol", "ob_bids", "ob_asks"
@@ -31,6 +35,7 @@ def priceStep(price: float) -> float:
             return round(factor * magnitude, 10)
     return round(10 * magnitude, 10)
 
+
 # ccxt 统一后的订单失败终态
 kOrderFailedStatuses: tuple[str, ...] = (
     'cancel', 'canceled', 'cancelled', 'rejected', 'expired', 'failed'
@@ -39,32 +44,36 @@ kOrderFailedStatuses: tuple[str, ...] = (
 # kEvt_Market 子消息 ID
 eMarketId = {
     # 缓存
-    'balance':       1000,      # 初始化账号数据
-    'positions':     1001,      # 初始化仓位数据
-    'submit':        1002,      # 策略下单意图入队
-    'order':         1004,      # 下单已提交,记录待匹配
-    'orderFailed':   1005,      # 下单失败,回滚待匹配记录
-    'orderAccepted': 1006,      # REST已返回交易所orderID,回填待匹配记录
+    'balance':        1000,     # 初始化账号数据
+    'positions':      1001,     # 初始化仓位数据
+    'submit':         1002,     # 策略下单意图入队
+    'order':          1004,     # 下单已提交,记录待匹配
+    'orderFailed':    1005,     # 下单失败,回滚待匹配记录
+    'orderAccepted':  1006,     # REST已返回交易所orderID,回填待匹配记录
 
     # ws
-    'wsBalance':     1100,      # ws 个人数据更新
-    'wsOrder':       1101,      # ws order更新
+    'wsBalance':      1100,     # ws 个人数据更新
+    'wsOrder':        1101,     # ws order更新
 
     # set
-    'scKline':       1200,      # 订阅k线数据
-    'scOrderFlow':   1201,      # 订阅OrderFlow数据(OI/CVD/Heatmap)
+    'scKline':        1200,     # 订阅k线数据
+    'scOrderFlow':    1201,     # 订阅OrderFlow数据(OI/CVD/Heatmap)
 
     # get
-    'gcKline':       1300,      # 获取k线
-    'gBalance':      1301,      # 获得center balance数据
-    'gPosit':        1302,      # 检测交易所是否存在持仓
-    'gOpenOrders':   1303,      # 获取本地待成交订单
-    'uOpenOrder':    1304,      # 更新本地待成交订单追踪信息
-    'checkOrders':   1305,      # 检查待成交订单
-    'gcOrderFlow':   1306,      # 获取OrderFlow数据
-    'gcFunding':     1307,      # 获取资金费率历史
-    'gcHeat':        1308,      # 获取1m热力数据(深度/清算)
-    'gcHeatInfo':    1309,      # 获取1m热力最新写入时间
+    'gcKline':        1300,     # 获取5m基准k线
+    'gBalance':       1301,     # 获得center balance数据
+    'gPosit':         1302,     # 检测交易所是否存在持仓
+    'gOpenOrders':    1303,     # 获取本地待成交订单
+    'uOpenOrder':     1304,     # 更新本地待成交订单追踪信息
+    'checkOrders':    1305,     # 检查待成交订单
+    'gcOrderFlow':    1306,     # 获取OrderFlow数据
+    'gcFunding':      1307,     # 获取资金费率历史
+    'gcHeat':         1308,     # 获取1m热力数据(深度/清算)
+    'gcHeatInfo':     1309,     # 获取1m热力最新写入时间
+    'gcRawKline':     1310,     # 按需透传拉取原始K线(不落盘, 供1m等临时周期使用)
+    'gcHistory':      1311,     # 获取长周期历史K线(a/b/c加载并纳入统一落盘)
+    'gcLatestPrice':  1312,     # 获取最新成交价
+    'gcPremiumIndex': 1313,     # 获取实时预测资金费率与标记价格
 }
 
 # oms下单优先度
@@ -77,9 +86,9 @@ from server.market.marketMgr import marketMgr
 
 __all__ = [
     'kPm', 'kSpot', 'kSwap', 'kFuture', 'kDelivery',
-    'kBuy', 'kSell', 'kFind', 'kMarket', 'kLimit',
+    'kBuy', 'kSell', 'kFind', 'kMarket', 'kLimit', 'kStopMarket',
     'kLong', 'kShort',
-    'kKlineHead', 'kOfHead', 'kHeatHead', 'priceStep',
+    'kKlineHead', 'kFullKlineHead', 'kOfHead', 'kHeatHead', 'priceStep',
     'kOrderFailedStatuses',
     'eMarketId',
     'kPriority_ForceClose', 'kPriority_Cancel', 'kPriority_Normal',

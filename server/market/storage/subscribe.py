@@ -5,7 +5,9 @@ from typing import Any, Coroutine
 import ccxt
 import numpy as np
 import pandas as pd
-from server.market import eMarketId, kHeatHead, kKlineHead, kOfHead, kSpot, priceStep
+from server.market import (
+    eMarketId, kFullKlineHead, kHeatHead, kKlineHead, kOfHead, kSpot, priceStep
+)
 from server.market.baseExchange import baseExchange
 from server.utils import (
     diff_Pdtime, evtConnect, evtFire, evtFireAsync, evtReturn,
@@ -19,18 +21,17 @@ kHeatSuffix = '_ht'
 kCheckOrderTime = '5s'
 kKlineTimeframe = '5m'
 kSaveTimeframe = '1h'
-kHeatTimeframe = '1m'  # 深度/清算热力数据采集周期(纯REST)
-kDepthLevels = 1000  # 盘口快照档位; 期货上限1000, 约覆盖现价±65 USDT
-kDepthStepRatio = 5  # 存储桶 = 显示档位/5, 保留细节给显示网格再聚合
-kColdStartOfBars = 1500  # 无保存OF数据时按单次最大量回补(合约单页上限), 避免首屏热力只有几根
+kHeatTimeframe = '1m'
+kDepthLevels = 1000
+kDepthStepRatio = 5
+kColdStartOfBars = 1500
+
 
 def _compressDepth(depthRaw: dict | None) -> tuple[str, str]:
-    """将原始盘口按固定绝对价格桶聚合成紧凑JSON; 步长约为显示档位的1/5"""
+    """将原始盘口按固定绝对价格桶聚合成紧凑JSON"""
     if not depthRaw or not depthRaw.get('bids') or not depthRaw.get('asks'):
         return '{}', '{}'
-    bestBid = float(depthRaw['bids'][0][0])
-    bestAsk = float(depthRaw['asks'][0][0])
-    midPrice = (bestBid + bestAsk) * 0.5
+    midPrice = (float(depthRaw['bids'][0][0]) + float(depthRaw['asks'][0][0])) * 0.5
     step = priceStep(midPrice) / kDepthStepRatio
     decimals = max(0, -int(math.floor(math.log10(step))) + 1)
 
@@ -38,20 +39,51 @@ def _compressDepth(depthRaw: dict | None) -> tuple[str, str]:
         buckets: dict[str, float] = {}
         for priceStr, qtyStr in levels:
             p, q = float(priceStr), float(qtyStr)
-            bucketPrice = round(round(p / step) * step, decimals)
-            key = f"{bucketPrice:g}"
-            buckets[key] = round(buckets.get(key, 0.0) + p * q, 2)  # 存名义价值(USDT)
+            key = f"{round(round(p / step) * step, decimals):g}"
+            buckets[key] = round(buckets.get(key, 0.0) + p * q, 2)
         return json.dumps(buckets, separators=(',', ':'))
 
     return _bucketize(depthRaw['bids']), _bucketize(depthRaw['asks'])
 
 
+async def persistMarketData(buffer: dict, historyCache: dict) -> None:
+    """独立统一落盘入口: 整理5m K线/OrderFlow/1m热力/长周期历史快照并并行落盘"""
+    snapshots: list[tuple[pdData, str]] = []
+    for canonical, symbols in buffer.items():
+        for symbol, slot in symbols.items():
+            baseName = f"{canonical}_{symbol}"
+            if slot['ready'].is_set() and slot['kLine'] is not None:
+                snapshots.append((pdData(head=kKlineHead, data=slot['kLine'].raw(), style='copy'),
+                                  f"{baseName}{kFileType}"))
+            if not slot['enableOf']:
+                continue
+            if slot['ofReady'].is_set() and slot['orderFlow'] is not None:
+                snapshots.append((pdData(head=kOfHead, data=slot['orderFlow'].raw(), style='copy'),
+                                  f"{baseName}{kOfSuffix}{kFileType}"))
+            if slot['heatReady'].is_set() and not slot['heat'].empty():
+                snapshots.append((pdData(head=kHeatHead, data=slot['heat'].raw(), style='copy'),
+                                  f"{baseName}{kHeatSuffix}{kFileType}"))
+
+    for (canonical, symbol, timeframe), histPd in historyCache.items():
+        if histPd is not None and not histPd.empty():
+            snapshots.append((pdData(head=kFullKlineHead, data=histPd.raw(), style='copy'),
+                              f"{canonical}_{symbol}_{timeframe}{kFileType}"))
+
+    if not snapshots:
+        return
+    await asyncio.gather(*(
+        asyncio.to_thread(snapshot.save2File, fileName)
+        for snapshot, fileName in snapshots
+    ))
+
+
 class storageSubscribe:
-    """K线与OrderFlow订阅、内存缓存和定时持久化。"""
+    """原始行情数据订阅、定时采集、内存缓存与统一持久化"""
 
     def __init__(self) -> None:
         self._exchanges: dict[str, baseExchange] = {}
         self._buffer: dict[str, dict[str, dict[str, Any]]] = {}
+        self._history: dict[tuple[str, str, str], pdData] = {}
         self._latest: dict[tuple[str, str], pd.DataFrame] = {}
         self._watchSymbols: dict[tuple[str, str], set[str]] = {}
         self._watchOfSymbols: dict[str, set[str]] = {}
@@ -69,68 +101,52 @@ class storageSubscribe:
         for exName, exchange in markets.items():
             self._exchanges[exName] = exchange
             self._exchanges[exchange.get('id')] = exchange
-        print("~~~~~storageSubscribe 交易所~~~~", self._exchanges)
 
     def evtProcess(self, key: object, *args: Any) -> Any:
         id = args[0]
         if key == kEvt_GetTime:
-            # print("~~evtProcess~~~",id)
-            if id == 'subscribe':
-                if len(args) < 2 or args[1] != kCheckOrderTime:
-                    return False
-                orders = evtReturn(kEvt_Market, 'storageOrders', eMarketId['gOpenOrders']) or []
-                hasOrders = bool(orders)
-                if hasOrders:
-                    log(f"[subscribe] 触发订单追踪: {len(orders)}笔挂单")
-                    evtFireAsync(kEvt_Market, eMarketId['checkOrders'])
-                else:
-                    log('[subscribe] 订单追踪结束: 当前无挂单')
-                return not hasOrders
-            if id == kCheckOrderTime:
-                evtFireAsync(kEvt_Market, eMarketId['checkOrders'])
-            elif id == kKlineTimeframe:
-                self._startTask(self._updateAll(), '5分钟数据更新')
-            elif id == kSaveTimeframe:
-                self._scheduleSave()
-            elif id == kHeatTimeframe:
-                # 上一轮未结束(交易所慢/限频)时跳过本轮, 避免并发写同一缓存
-                if self._heatTask is None or self._heatTask.done():
-                    self._heatTask = self._startTask(self._updateHeatAll(), '1分钟热力更新')
-            return None
-
+            return self._handleTimeEvt(id, args)
         if key != kEvt_Market:
             return None
 
-        def _addKlines() -> None:
-            self._subscribe(args[1], enableOf=False)
-
-        def _addOrderFlow() -> None:
-            self._subscribe(args[1], enableOf=True)
-
-        async def _getCandles() -> pdData:
-            return await self._waitData(args[1], args[2], isOf=False)
-
-        async def _getOrderFlow() -> pdData:
-            return await self._waitData(args[1], args[2], isOf=True)
-
-        async def _getFunding() -> pdData:
-            return await self._fundingData(args[1], args[2], args[3])
-
-        async def _getHeat() -> pdData:
-            return await self._waitHeatData(args[1], args[2])
-
-        def _getHeatInfo() -> dict:
-            return self._heatInfo(args[1], args[2])
-
         return switchFn({
-            eMarketId['scKline']: _addKlines,
-            eMarketId['scOrderFlow']: _addOrderFlow,
-            eMarketId['gcKline']: _getCandles,
-            eMarketId['gcOrderFlow']: _getOrderFlow,
-            eMarketId['gcFunding']: _getFunding,
-            eMarketId['gcHeat']: _getHeat,
-            eMarketId['gcHeatInfo']: _getHeatInfo,
+            eMarketId['scKline']:        lambda: self._subscribe(args[1], enableOf=False),
+            eMarketId['scOrderFlow']:    lambda: self._subscribe(args[1], enableOf=True),
+            eMarketId['gcKline']:        lambda: self._waitData(args[1], args[2], isOf=False),
+            eMarketId['gcOrderFlow']:    lambda: self._waitData(args[1], args[2], isOf=True),
+            eMarketId['gcFunding']:      lambda: self._fundingData(args[1], args[2], args[3]),
+            eMarketId['gcHeat']:         lambda: self._waitHeatData(args[1], args[2]),
+            eMarketId['gcHeatInfo']:     lambda: self._heatInfo(args[1], args[2]),
+            eMarketId['gcRawKline']:     lambda: self._rawKlineData(
+                args[1], args[2], args[3], args[4] if len(args) > 4 else [], args[5] if len(args) > 5 else 0
+            ),
+            eMarketId['gcHistory']:      lambda: self._historyData(
+                args[1], args[2], args[3], args[4] if len(args) > 4 else 0
+            ),
+            eMarketId['gcLatestPrice']:  lambda: self._latestPrice(args[1], args[2]),
+            eMarketId['gcPremiumIndex']: lambda: self._premiumIndexData(args[1], args[2]),
         }, key=id)
+
+    def _handleTimeEvt(self, id: Any, args: tuple) -> Any:
+        if id == 'subscribe':
+            if len(args) < 2 or args[1] != kCheckOrderTime:
+                return False
+            orders = evtReturn(kEvt_Market, 'storageOrders', eMarketId['gOpenOrders']) or []
+            if orders:
+                log(f"[subscribe] 触发订单追踪: {len(orders)}笔挂单")
+                evtFireAsync(kEvt_Market, eMarketId['checkOrders'])
+            else:
+                log('[subscribe] 订单追踪结束: 当前无挂单')
+            return not orders
+        if id == kCheckOrderTime:
+            evtFireAsync(kEvt_Market, eMarketId['checkOrders'])
+        elif id == kKlineTimeframe:
+            self._startTask(self._updateAll(), '5分钟数据更新')
+        elif id == kSaveTimeframe:
+            self._scheduleSave()
+        elif id == kHeatTimeframe and (self._heatTask is None or self._heatTask.done()):
+            self._heatTask = self._startTask(self._updateHeatAll(), '1分钟热力更新')
+        return None
 
     def _startTask(self, coroutine: Coroutine[Any, Any, Any], label: str) -> asyncio.Task:
         return spawnTask(coroutine, name=f"subscribe:{label}")
@@ -155,28 +171,20 @@ class storageSubscribe:
         changedLiqEx: set[str] = set()
         for canonical, exchange, category, symbol in subscriptions:
             slot = self._buffer.setdefault(canonical, {}).setdefault(symbol, {
-                'kLine': None,
-                'orderFlow': None,
-                'heat': None,
-                'enableOf': False,
+                'kLine': None, 'orderFlow': None, 'heat': None, 'enableOf': False,
                 'liqBuffer': {'long': 0.0, 'short': 0.0},
-                'ready': asyncio.Event(),
-                'ofReady': asyncio.Event(),
-                'heatReady': asyncio.Event(),
-                'heatEnd': None,
+                'ready': asyncio.Event(), 'ofReady': asyncio.Event(),
+                'heatReady': asyncio.Event(), 'heatEnd': None,
             })
             if enableOf and not slot['enableOf']:
                 slot['enableOf'] = True
-                if category != kSpot:
-                    ofSet = self._watchOfSymbols.setdefault(canonical, set())
-                    if symbol not in ofSet:
-                        ofSet.add(symbol)
-                        changedLiqEx.add(canonical)
+                if category != kSpot and symbol not in self._watchOfSymbols.setdefault(canonical, set()):
+                    self._watchOfSymbols[canonical].add(symbol)
+                    changedLiqEx.add(canonical)
 
             group = (canonical, category)
-            watchedSymbols = self._watchSymbols.setdefault(group, set())
-            if symbol not in watchedSymbols:
-                watchedSymbols.add(symbol)
+            if symbol not in self._watchSymbols.setdefault(group, set()):
+                self._watchSymbols[group].add(symbol)
                 changedGroups.add(group)
 
             if not slot['ready'].is_set() or (enableOf and not slot['ofReady'].is_set()):
@@ -192,10 +200,8 @@ class storageSubscribe:
         if current is not None and not current.done():
             current.cancel()
         canonical, category = group
-        exchange = self._exchanges[canonical]
-        symbols = sorted(self._watchSymbols[group])
         self._watchTasks[group] = self._startTask(
-            self._watchLoop(canonical, exchange, category, symbols),
+            self._watchLoop(canonical, self._exchanges[canonical], category, sorted(self._watchSymbols[group])),
             f"K线WS监听 {canonical}/{category}"
         )
 
@@ -203,11 +209,10 @@ class storageSubscribe:
         current = self._liqTasks.get(canonical)
         if current is not None and not current.done():
             current.cancel()
-        exchange = self._exchanges[canonical]
         symbols = sorted(self._watchOfSymbols.get(canonical, set()))
         if symbols:
             self._liqTasks[canonical] = self._startTask(
-                self._watchLiqLoop(canonical, exchange, symbols),
+                self._watchLiqLoop(canonical, self._exchanges[canonical], symbols),
                 f"强平WS监听 {canonical}"
             )
 
@@ -225,8 +230,8 @@ class storageSubscribe:
                     await asyncio.sleep(0.1)
             except asyncio.CancelledError:
                 raise
-            except Exception as exception:
-                warn(f"[subscribe] K线WS异常 {canonical}/{category}: {exception}, {delay:.0f}s后重试")
+            except ccxt.BaseError as exception:
+                warn(f"[subscribe] K线WS网络异常 {canonical}/{category}: {exception}, {delay:.0f}s后重试")
                 await asyncio.sleep(delay)
                 delay = min(delay * 1.5, 60.0)
 
@@ -243,8 +248,8 @@ class storageSubscribe:
                         slot['liqBuffer']['short'] += item['liq_short']
             except asyncio.CancelledError:
                 raise
-            except Exception as exception:
-                warn(f"[subscribe] 强平WS异常 {canonical}: {exception}, {delay:.0f}s后重试")
+            except ccxt.BaseError as exception:
+                warn(f"[subscribe] 强平WS网络异常 {canonical}: {exception}, {delay:.0f}s后重试")
                 await asyncio.sleep(delay)
                 delay = min(delay * 1.5, 60.0)
 
@@ -253,34 +258,23 @@ class storageSubscribe:
         current = self._refreshTasks.get(key)
         if current is not None and not current.done():
             return
-        operation = self._initialize(canonical, exchange, symbol) if initial \
-            else self._fallback(canonical, exchange, symbol)
-        task = self._startTask(operation, f"数据REST更新 {canonical}/{symbol}")
+        op = self._initialize(canonical, exchange, symbol) if initial else self._fallback(canonical, exchange, symbol)
+        task = self._startTask(op, f"数据REST更新 {canonical}/{symbol}")
         self._refreshTasks[key] = task
+        task.add_done_callback(lambda t: self._refreshTasks.pop(key, None) if self._refreshTasks.get(key) is t else None)
 
-        def _clear(doneTask: asyncio.Task) -> None:
-            if self._refreshTasks.get(key) is doneTask:
-                self._refreshTasks.pop(key, None)
-
-        task.add_done_callback(_clear)
-
-    async def _fetchKline(self, exchange: baseExchange, symbol: str, seTime: list, limit: int, errorMsg: str) -> pd.DataFrame | None:
+    @staticmethod
+    async def _safeApi(exchange: baseExchange, fn, *args) -> Any:
         try:
-            frame = await threadCall(exchange, exchange.getKline, symbol, seTime, kKlineTimeframe, limit)
+            return await threadCall(exchange, fn, *args)
         except ccxt.BaseError as exception:
-            warn(f"[subscribe] {errorMsg}: {exchange.get('id')}/{symbol} {exception}")
+            warn(f"[subscribe] 交易所API异常 {exchange.get('id')}.{fn.__name__}: {exception}")
             return None
-        if frame is None or frame.empty:
-            warn(f"[subscribe] {errorMsg}: {exchange.get('id')}/{symbol} seTime={seTime} limit={limit}")
-            return None
-        return frame
 
-    async def _fetchFunding(self, exchange: baseExchange, symbol: str, seTime: list) -> pd.DataFrame | None:
-        try:
-            return await threadCall(exchange, exchange.fundingHistory, symbol, seTime)
-        except ccxt.BaseError as exception:
-            warn(f"[subscribe] 资金费率获取失败: {exchange.get('id')}/{symbol} {exception}")
-            return None
+    async def _fetchKline(self, exchange: baseExchange, symbol: str, seTime: list,
+                          limit: int, timeframe: str = kKlineTimeframe) -> pd.DataFrame | None:
+        frame = await self._safeApi(exchange, exchange.getKline, symbol, seTime, timeframe, limit)
+        return None if frame is None or frame.empty else frame
 
     @staticmethod
     def _applyOi(ofCache: pdData, oiFrame: pd.DataFrame | None) -> None:
@@ -292,8 +286,7 @@ class storageSubscribe:
                 continue
             if col not in frame.columns:
                 frame[col] = np.nan
-            valueMap = dict(zip(oiFrame['candle_begin_time'], oiFrame[col]))
-            matched = frame['candle_begin_time'].map(valueMap)
+            matched = frame['candle_begin_time'].map(dict(zip(oiFrame['candle_begin_time'], oiFrame[col])))
             mask = matched.notna()
             if mask.any():
                 frame.loc[mask, col] = matched[mask]
@@ -312,7 +305,6 @@ class storageSubscribe:
             if mask.any():
                 frame.loc[mask, 'funding_bps'] = matched[mask]
             return
-        # 指定起点时整段重写: 资金费只在结算bar有值, 其余置空, 覆盖历史文件里的占位值
         mask = frame['candle_begin_time'] >= start
         if mask.any():
             frame.loc[mask, 'funding_bps'] = frame.loc[mask, 'candle_begin_time'].map(rateMap)
@@ -325,15 +317,15 @@ class storageSubscribe:
             cache = await asyncio.to_thread(pdData, head=kKlineHead, read=baseFile)
             slot['kLine'] = cache
 
-        needIncremental = not cache.empty()
-        seTime = [cache.raw(-1, 'candle_begin_time'), 'now'] if needIncremental else []
+        needInc = not cache.empty()
+        seTime = [cache.raw(-1, 'candle_begin_time'), 'now'] if needInc else []
         frame = None
-        if not needIncremental or diff_Pdtime(seTime[0]) >= timeFrame2Float(kKlineTimeframe):
-            frame = await self._fetchKline(exchange, symbol, seTime, 0, '交易所未返回K线')
+        if not needInc or diff_Pdtime(seTime[0]) >= timeFrame2Float(kKlineTimeframe):
+            frame = await self._fetchKline(exchange, symbol, seTime, 0)
         baseFirst = cache.raw()['candle_begin_time'].iloc[0] if not cache.empty() else (
             frame['candle_begin_time'].iloc[0] if frame is not None else None)
-        funding = await self._fetchFunding(exchange, symbol, [baseFirst, 'now']) \
-            if baseFirst is not None else None
+        funding = await self._safeApi(exchange, exchange.fundingHistory, symbol, [baseFirst, 'now']) if baseFirst else None
+
         if frame is not None:
             klineFrame = frame[list(kKlineHead)]
             if funding is not None and not funding.empty:
@@ -357,48 +349,28 @@ class storageSubscribe:
             slot['orderFlow'] = ofCache
 
         if ofCache.empty():
-            # 没有保存的OF历史: 回补一次单次最大量(合约1500根/现货1000根), 而不是从当前bar开始累积
-            backfill = kColdStartOfBars * timeFrame2Float(kKlineTimeframe)
-            coldStart = pd.Timestamp.now(tz='UTC').tz_localize(None) - pd.Timedelta(seconds=backfill)
-            frame = await self._fetchKline(exchange, symbol, [coldStart, 'now'], 0, '交易所未返回OF冷启动K线')
-            log(f"[subscribe] OF冷启动回补 {canonical}/{symbol} bars≈{kColdStartOfBars} from={coldStart}")
+            coldStart = pd.Timestamp.now(tz='UTC').tz_localize(None) - pd.Timedelta(
+                seconds=kColdStartOfBars * timeFrame2Float(kKlineTimeframe))
+            frame = await self._fetchKline(exchange, symbol, [coldStart, 'now'], 0)
         else:
             ofSeTime = [ofCache.raw(-1, 'candle_begin_time'), 'now']
-            if frame is None or (ofSeTime and ofSeTime != seTime):
-                if not ofSeTime or diff_Pdtime(ofSeTime[0]) >= timeFrame2Float(kKlineTimeframe):
-                    frame = await self._fetchKline(exchange, symbol, ofSeTime, 0, '交易所未返回OF增量K线')
+            if (frame is None or ofSeTime != seTime) and diff_Pdtime(ofSeTime[0]) >= timeFrame2Float(kKlineTimeframe):
+                frame = await self._fetchKline(exchange, symbol, ofSeTime, 0)
 
         ofDf = None
         if frame is not None and not frame.empty:
             ofCols = [c for c in ("candle_begin_time", "quote_vol", "taker_buy_vol", "taker_buy_quote_vol") if c in frame.columns]
             ofDf = frame[ofCols].copy()
 
-        cacheFrame = ofCache.raw()
-        baseFirst = cacheFrame['candle_begin_time'].iloc[0] if not ofCache.empty() else (
+        baseFirst = ofCache.raw()['candle_begin_time'].iloc[0] if not ofCache.empty() else (
             ofDf['candle_begin_time'].iloc[0] if ofDf is not None else None)
         if baseFirst is not None:
-            # OI与CVD使用同一请求起点(交易所OI仅保留30天, 会自动截断), 并补齐已有缓存缺失的OI
-            try:
-                oiFrame = await threadCall(exchange, exchange.getOiHist, symbol, [baseFirst, 'now'], kKlineTimeframe, 0)
-            except ccxt.BaseError as exception:
-                warn(f"[subscribe] OI历史获取失败: {exchange.get('id')}/{symbol} {exception}")
-                oiFrame = None
-            try:
-                depthRaw = await threadCall(exchange, exchange.depth, symbol, kDepthLevels)
-            except ccxt.BaseError as exception:
-                warn(f"[subscribe] 深度快照获取失败: {exchange.get('id')}/{symbol} {exception}")
-                depthRaw = None
+            oiFrame = await self._safeApi(exchange, exchange.getOiHist, symbol, [baseFirst, 'now'], kKlineTimeframe, 0)
+            depthRaw = await self._safeApi(exchange, exchange.depth, symbol, kDepthLevels)
             bidsJson, asksJson = _compressDepth(depthRaw)
-            log(f"[depth] init {canonical}/{symbol} raw={'yes' if depthRaw else 'no'} "
-                f"bids={len((depthRaw or {}).get('bids') or [])} asks={len((depthRaw or {}).get('asks') or [])} "
-                f"buckets={len(json.loads(bidsJson))}/{len(json.loads(asksJson))} "
-                f"json={len(bidsJson)} target={'ofDf' if ofDf is not None else 'cache'}")
-            if ofDf is not None:
-                if oiFrame is not None and not oiFrame.empty:
-                    ofDf = pd.merge(ofDf, oiFrame, on='candle_begin_time', how='left')
-                target = ofDf
-            else:
-                target = ofCache.raw() if not ofCache.empty() else None
+            if ofDf is not None and oiFrame is not None and not oiFrame.empty:
+                ofDf = pd.merge(ofDf, oiFrame, on='candle_begin_time', how='left')
+            target = ofDf if ofDf is not None else (ofCache.raw() if not ofCache.empty() else None)
             if target is not None and (bidsJson != '{}' or asksJson != '{}'):
                 for col, value in (('ob_bids', bidsJson), ('ob_asks', asksJson)):
                     if col not in target.columns:
@@ -413,8 +385,7 @@ class storageSubscribe:
 
     async def _fallback(self, canonical: str, exchange: baseExchange, symbol: str) -> None:
         slot = self._buffer[canonical][symbol]
-        # 取limit=2防止整点刚开盘1秒的残缺K线覆盖历史, 若已开启OrderFlow则顺带采集OI与Depth
-        frame = await self._fetchKline(exchange, symbol, [], 2, '交易所未返回最新K线')
+        frame = await self._fetchKline(exchange, symbol, [], 2)
         if frame is None:
             return
         closedFrame = frame.iloc[:-1] if len(frame) > 1 else frame
@@ -422,8 +393,8 @@ class storageSubscribe:
             return
         lastRow = closedFrame.iloc[-1]
         beginTime = lastRow['candle_begin_time']
-        funding = await self._fetchFunding(exchange, symbol,
-                                           [beginTime - pd.Timedelta(hours=8), 'now'])
+        funding = await self._safeApi(exchange, exchange.fundingHistory, symbol,
+                                      [beginTime - pd.Timedelta(hours=8), 'now'])
         klineFrame = closedFrame[list(kKlineHead)]
         if funding is not None and not funding.empty:
             klineFrame = pd.merge(klineFrame, funding, on='candle_begin_time', how='left')
@@ -433,32 +404,23 @@ class storageSubscribe:
         if not slot['enableOf']:
             return
         oiVal, oiUsdt = np.nan, np.nan
-        oiFrame = await threadCall(exchange, exchange.getOiHist, symbol, [], kKlineTimeframe, 2)
+        oiFrame = await self._safeApi(exchange, exchange.getOiHist, symbol, [], kKlineTimeframe, 2)
         if oiFrame is not None and not oiFrame.empty:
             matched = oiFrame[oiFrame['candle_begin_time'] == beginTime]
             targetOi = matched.iloc[-1] if not matched.empty else oiFrame.iloc[-1]
             oiVal, oiUsdt = float(targetOi['oi']), float(targetOi['oi_val'])
 
-        depthRaw = await threadCall(exchange, exchange.depth, symbol, kDepthLevels)
-        bidsJson, asksJson = _compressDepth(depthRaw)
-        log(f"[depth] fallback {canonical}/{symbol} raw={'yes' if depthRaw else 'no'} "
-            f"bids={len((depthRaw or {}).get('bids') or [])} asks={len((depthRaw or {}).get('asks') or [])} "
-            f"buckets={len(json.loads(bidsJson))}/{len(json.loads(asksJson))} json={len(bidsJson)}")
-        liqLong = slot['liqBuffer']['long']
-        liqShort = slot['liqBuffer']['short']
+        bidsJson, asksJson = _compressDepth(await self._safeApi(exchange, exchange.depth, symbol, kDepthLevels))
+        liqLong, liqShort = slot['liqBuffer']['long'], slot['liqBuffer']['short']
         slot['liqBuffer'] = {'long': 0.0, 'short': 0.0}
-
         slot['orderFlow'].dataConcat({
             'candle_begin_time': beginTime,
             'quote_vol': float(lastRow.get('quote_vol', np.nan)),
             'taker_buy_vol': float(lastRow.get('taker_buy_vol', np.nan)),
             'taker_buy_quote_vol': float(lastRow.get('taker_buy_quote_vol', np.nan)),
-            'oi': oiVal,
-            'oi_val': oiUsdt,
-            'liq_long_vol': liqLong,
-            'liq_short_vol': liqShort,
-            'ob_bids': bidsJson,
-            'ob_asks': asksJson,
+            'oi': oiVal, 'oi_val': oiUsdt,
+            'liq_long_vol': liqLong, 'liq_short_vol': liqShort,
+            'ob_bids': bidsJson, 'ob_asks': asksJson,
         })
 
     async def _updateExchange(self, canonical: str, symbols: dict[str, dict[str, Any]]) -> None:
@@ -466,77 +428,49 @@ class storageSubscribe:
         if exchange is None:
             return
         for symbol, slot in list(symbols.items()):
-            key = (canonical, symbol)
             if not slot['ready'].is_set() or (slot['enableOf'] and not slot['ofReady'].is_set()):
                 self._scheduleRefresh(canonical, exchange, symbol, initial=True)
                 continue
-            # 缓存落后超过3根K线时走完整增量补齐, 避免_fallback只补最后2根造成中间断档
-            stale = diff_Pdtime(slot['kLine'].raw(-1, 'candle_begin_time'))
-            if stale >= 3 * timeFrame2Float(kKlineTimeframe):
+            if diff_Pdtime(slot['kLine'].raw(-1, 'candle_begin_time')) >= 3 * timeFrame2Float(kKlineTimeframe):
                 self._scheduleRefresh(canonical, exchange, symbol, initial=True)
                 continue
-            # 开启OrderFlow的币种走REST采样(需精确TakerVol/OI/Depth); 普通币种优先用WS缓存
-            latest = self._latest.pop(key, None)
+            latest = self._latest.pop((canonical, symbol), None)
             if not slot['enableOf'] and latest is not None and slot['kLine'] is not None:
                 slot['kLine'].pfConcat(latest)
                 continue
             await self._fallback(canonical, exchange, symbol)
 
     async def _updateAll(self) -> None:
-        # 交易所之间并发执行, 单交易所内部串行排队复用单线程executor
-        await asyncio.gather(*(
-            self._updateExchange(canonical, symbols)
-            for canonical, symbols in list(self._buffer.items())
-        ), return_exceptions=True)
+        await asyncio.gather(*(self._updateExchange(c, s) for c, s in list(self._buffer.items())))
 
     async def _updateHeatAll(self) -> None:
-        # 1m 深度/清算热力采样: 不依赖任何WS, 只用REST(K线/深度/OI)
-        await asyncio.gather(*(
-            self._updateHeatExchange(canonical, symbols)
-            for canonical, symbols in list(self._buffer.items())
-        ), return_exceptions=True)
+        await asyncio.gather(*(self._updateHeatExchange(c, s) for c, s in list(self._buffer.items())))
 
     async def _updateHeatExchange(self, canonical: str, symbols: dict[str, dict[str, Any]]) -> None:
         exchange = self._exchanges.get(canonical)
         if exchange is None:
             return
         for symbol, slot in list(symbols.items()):
-            if not slot['enableOf']:
-                continue
-            try:
+            if slot['enableOf']:
                 await self._updateHeatSymbol(canonical, exchange, symbol, slot)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                warn(f"[heat] 1m采样异常 {canonical}/{symbol}: {exception}")
 
-    async def _updateHeatSymbol(self, canonical: str, exchange: baseExchange,
-                                symbol: str, slot: dict[str, Any]) -> None:
+    async def _updateHeatSymbol(self, canonical: str, exchange: baseExchange, symbol: str, slot: dict[str, Any]) -> None:
         heat: pdData | None = slot.get('heat')
         if heat is None:
-            heat = await asyncio.to_thread(
-                pdData, head=kHeatHead, read=f"{canonical}_{symbol}{kHeatSuffix}")
+            heat = await asyncio.to_thread(pdData, head=kHeatHead, read=f"{canonical}_{symbol}{kHeatSuffix}")
             slot['heat'] = heat
         lastTime = heat.raw(-1, 'candle_begin_time') if not heat.empty() else None
-        try:
-            frame = await threadCall(exchange, exchange.getKline, symbol, [], kHeatTimeframe, 3)
-        except ccxt.BaseError as exception:
-            warn(f"[heat] 1m K线获取失败: {exchange.get('id')}/{symbol} {exception}")
-            return
-        if frame is None or frame.empty:
+        frame = await self._fetchKline(exchange, symbol, [], 3, timeframe=kHeatTimeframe)
+        if frame is None:
             return
         closed = frame.iloc[:-1] if len(frame) > 1 else frame.iloc[0:0]
         if lastTime is not None:
             closed = closed[closed['candle_begin_time'] > lastTime]
         if closed.empty:
             return
-        try:
-            depthRaw = await threadCall(exchange, exchange.depth, symbol, kDepthLevels)
-        except ccxt.BaseError as exception:
-            warn(f"[heat] 深度快照获取失败: {exchange.get('id')}/{symbol} {exception}")
-            depthRaw = None
-        bidsJson, asksJson = _compressDepth(depthRaw)
-        liveOi = await self._liveOi(exchange, symbol)
+
+        bidsJson, asksJson = _compressDepth(await self._safeApi(exchange, exchange.depth, symbol, kDepthLevels))
+        liveOi = await self._safeApi(exchange, exchange.openInterest, symbol)
         prevOi = heat.raw(-1, 'oi') if not heat.empty() else np.nan
         prevOiVal = heat.raw(-1, 'oi_val') if not heat.empty() else np.nan
         rows = []
@@ -551,24 +485,56 @@ class storageSubscribe:
                 'taker_buy_vol': row['taker_buy_vol'],
                 'taker_buy_quote_vol': row['taker_buy_quote_vol'],
                 'oi': oi, 'oi_val': oiVal,
-                # 盘口只挂在本分钟最新一根, 历史积压行留空由网格前向填充
                 'ob_bids': bidsJson if index == lastIndex else np.nan,
                 'ob_asks': asksJson if index == lastIndex else np.nan,
             })
         heat.pfConcat(pd.DataFrame(rows))
         slot['heatEnd'] = heat.raw(-1, 'candle_begin_time')
         slot['heatReady'].set()
-        log(f"[heat] {canonical}/{symbol} +{len(rows)}bars end={slot['heatEnd']} "
-            f"oi={'live' if liveOi is not None else 'carry'} "
-            f"ob={'yes' if bidsJson != '{}' or asksJson != '{}' else 'no'}")
 
-    @staticmethod
-    async def _liveOi(exchange: baseExchange, symbol: str) -> float | None:
-        # 历史OI接口最小5m, 1m热度用实时持仓量快照; 现货/不支持时返回None由上一行沿用
-        try:
-            return await threadCall(exchange, exchange.openInterest, symbol)
-        except ccxt.BaseError:
-            return None
+    async def _rawKlineData(self, exName: str, symbol: str, timeframe: str, seTime: list, limit: int = 0) -> pdData:
+        """透传拉取原始K线(不入缓存、不落盘), 供kLine按需处理(如1m)"""
+        _, exchange = self._canonicalExchange(exName)
+        frame = await self._fetchKline(exchange, symbol, seTime, limit, timeframe=timeframe)
+        if frame is None:
+            return pdData(head=kFullKlineHead)
+        return pdData(head=kFullKlineHead, data=frame, style='copy')
+
+    async def _historyData(self, exName: str, symbol: str, timeframe: str, days: int = 0) -> pdData:
+        """长周期历史数据: a.读本地全量 -> b.无旧数据拉交易所最大量(或days天) -> c.本地+增量合并"""
+        canonical, exchange = self._canonicalExchange(exName)
+        key = (canonical, symbol, timeframe)
+        cache = self._history.get(key)
+        if cache is None:
+            cache = pdData(head=kFullKlineHead)
+            await asyncio.to_thread(cache.readFile, f"{canonical}_{symbol}_{timeframe}", True)
+            self._history[key] = cache
+
+        tfSec = timeFrame2Float(timeframe)
+        if cache.empty():
+            seTime = [pd.Timestamp.now(tz='UTC').tz_localize(None) - pd.Timedelta(days=days), 'now'] if days > 0 else []
+            frame = await self._fetchKline(exchange, symbol, seTime, 0, timeframe=timeframe)
+            if frame is not None:
+                cache.pfConcat(frame)
+        else:
+            lastTime = cache.raw(-1, 'candle_begin_time')
+            if diff_Pdtime(lastTime) >= tfSec:
+                frame = await self._fetchKline(exchange, symbol, [lastTime, 'now'], 0, timeframe=timeframe)
+                if frame is not None:
+                    cache.pfConcat(frame)
+        return pdData(head=kFullKlineHead, data=cache.raw(), style='copy')
+
+    async def _latestPrice(self, exName: str, symbol: str) -> float | None:
+        canonical, exchange = self._canonicalExchange(exName)
+        latest = self._latest.get((canonical, symbol))
+        if latest is not None and not latest.empty:
+            return float(latest['close'].iloc[-1])
+        ticker = await self._safeApi(exchange, exchange.tickers, symbol)
+        return float(ticker['price']) if ticker and ticker.get('price') is not None else None
+
+    async def _premiumIndexData(self, exName: str, symbol: str) -> dict | None:
+        _, exchange = self._canonicalExchange(exName)
+        return await self._safeApi(exchange, exchange.premiumIndex, symbol)
 
     def _heatInfo(self, exName: str, symbol: str) -> dict:
         canonical, _ = self._canonicalExchange(exName)
@@ -589,9 +555,9 @@ class storageSubscribe:
         return pdData(head=kHeatHead, data=slot['heat'].raw(), style='copy')
 
     async def _fundingData(self, exName: str, symbol: str, seTime: list) -> pdData:
-        canonical, exchange = self._canonicalExchange(exName)
+        _, exchange = self._canonicalExchange(exName)
         head = ("candle_begin_time", "funding_bps")
-        frame = await self._fetchFunding(exchange, symbol, seTime)
+        frame = await self._safeApi(exchange, exchange.fundingHistory, symbol, seTime)
         if frame is None or frame.empty:
             return pdData(head=head)
         return pdData(head=head, data=frame, style='copy')
@@ -601,41 +567,17 @@ class storageSubscribe:
         slot = self._buffer.get(canonical, {}).get(symbol)
         if slot is None:
             raise ValueError(f"数据尚未订阅: {canonical}/{symbol}")
-        targetEvent = slot['ofReady'] if isOf else slot['ready']
-        targetKey = 'orderFlow' if isOf else 'kLine'
-        targetHead = kOfHead if isOf else kKlineHead
-        await targetEvent.wait()
-        return pdData(head=targetHead, data=slot[targetKey].raw(), style='copy')
+        await (slot['ofReady'] if isOf else slot['ready']).wait()
+        key, head = ('orderFlow', kOfHead) if isOf else ('kLine', kKlineHead)
+        return pdData(head=head, data=slot[key].raw(), style='copy')
 
     def _scheduleSave(self) -> None:
         if self._saveTask is not None and not self._saveTask.done():
             return
-        snapshots: list[tuple[pdData, str]] = []
-        for canonical, symbols in self._buffer.items():
-            for symbol, slot in symbols.items():
-                if slot['ready'].is_set() and slot['kLine'] is not None:
-                    snapK = pdData(head=kKlineHead, data=slot['kLine'].raw(), style='copy')
-                    snapshots.append((snapK, f"{canonical}_{symbol}{kFileType}"))
-                if slot['enableOf'] and slot['ofReady'].is_set() and slot['orderFlow'] is not None:
-                    snapOf = pdData(head=kOfHead, data=slot['orderFlow'].raw(), style='copy')
-                    snapshots.append((snapOf, f"{canonical}_{symbol}{kOfSuffix}{kFileType}"))
-                if slot['enableOf'] and slot['heatReady'].is_set() and not slot['heat'].empty():
-                    snapHeat = pdData(head=kHeatHead, data=slot['heat'].raw(), style='copy')
-                    snapshots.append((snapHeat, f"{canonical}_{symbol}{kHeatSuffix}{kFileType}"))
-        self._saveTask = self._startTask(self._saveAll(snapshots), '数据小时保存')
-
-    async def _saveAll(self, snapshots: list[tuple[pdData, str]]) -> None:
-        await asyncio.gather(*(
-            asyncio.to_thread(snapshot.save2File, fileName)
-            for snapshot, fileName in snapshots
-        ))
+        self._saveTask = self._startTask(persistMarketData(self._buffer, self._history), '数据小时统一落盘')
 
     async def shutdown(self) -> None:
-        tasks: list[asyncio.Task] = [
-            *self._watchTasks.values(),
-            *self._liqTasks.values(),
-            *self._refreshTasks.values()
-        ]
+        tasks: list[asyncio.Task] = [*self._watchTasks.values(), *self._liqTasks.values(), *self._refreshTasks.values()]
         if self._heatTask is not None:
             tasks.append(self._heatTask)
         if self._saveTask is not None:
@@ -645,5 +587,5 @@ class storageSubscribe:
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        exchanges: list[baseExchange] = list({id(ex): ex for ex in self._exchanges.values()}.values())
-        await asyncio.gather(*(exchange.closeKlineWs() for exchange in exchanges), return_exceptions=True)
+        exchanges = list({id(ex): ex for ex in self._exchanges.values()}.values())
+        await asyncio.gather(*(ex.closeKlineWs() for ex in exchanges), return_exceptions=True)

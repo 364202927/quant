@@ -1,8 +1,6 @@
 from server.indicators.baseIndicators import *
 from server.utils import kEvt_Market, evtFire, evtReturn
-from server.market import eMarketId, kKlineHead
-
-kFileType = '.parquet'
+from server.market import eMarketId
 
 
 class kLine(baseIndicators):
@@ -10,12 +8,13 @@ class kLine(baseIndicators):
     def init(self):
         self._exName = None
 
-    def delimit(self, exName: str, symbols: list[str]):
+    def delimit(self, exName: str, symbols: list[str], enableOf: bool = False):
         self._exName = exName
-        evtFire(kEvt_Market, eMarketId['scKline'], {exName: symbols})
+        evtId = eMarketId['scOrderFlow'] if enableOf else eMarketId['scKline']
+        evtFire(kEvt_Market, evtId, {exName: symbols})
 
     def calculate(self, *args: baseIndicators) -> pdData | None:
-        if self._pd is None or self._pd.empty():
+        if self._pd is None or self._pd.raw() is None:
             return None
         pdResults: pdData | pd.DataFrame = self._pd.raw()
         for indicator in args:
@@ -25,38 +24,63 @@ class kLine(baseIndicators):
     def calculateTa(self, *args: baseIndicators) -> pdData | None:
         return self.calculate(*args)
 
-    async def getCandles(self, symbol: str, seTime: list | None = None,timeFrame: str = '5m', cover: bool = True) -> pdData:
-        request = evtReturn(kEvt_Market, 'storageSubscribe', eMarketId['gcKline'], self._exName, symbol)
+    def _request(self, evtId: int, *params):
+        request = evtReturn(kEvt_Market, 'storageSubscribe', evtId, *params)
         if request is None:
             raise RuntimeError('K线缓存服务未启动')
-        candles: pdData = await request
+        return request
+
+    async def getCandles(self, symbol: str, seTime: list | None = None, timeFrame: str = '5m', cover: bool = True, utcLocal: bool = True) -> pdData:
+        """统一K线出口: 1m走纯内存透传不落盘; >=5m从5m共享缓存重采样"""
+        if timeFrame == '1m':
+            limit = 0 if seTime else 300
+            candles: pdData = await self._request(eMarketId['gcRawKline'], self._exName, symbol, '1m', seTime or [], limit)
+            if cover:
+                self._pd = candles
+            return candles
+
+        candles = await self._request(eMarketId['gcKline'], self._exName, symbol)
         if seTime or timeFrame != '5m':
-            sampledDf = candles.resample(timeFrame, seTime, offsetUtc=False)
-            candles = pdData(head=kKlineHead, data=sampledDf, style='copy')
+            sampled = candles.resample(timeFrame, seTime, offsetUtc=False, utcLocal=utcLocal)
+            candles = pdData(data=sampled, style='copy')
         if cover:
             self._pd = candles
         return candles
 
-    async def getFunding(self, symbol: str, seTime: list) -> pdData:
-        request = evtReturn(kEvt_Market, 'storageSubscribe', eMarketId['gcFunding'], self._exName, symbol, seTime)
-        if request is None:
-            raise RuntimeError('资金费率服务未启动')
-        return await request
+    async def getHistory(self, symbol: str, timeFrame: str = '1D',
+                         days: int = 0, cover: bool = False) -> pdData:
+        """获取长周期历史K线(1D/1h等), days>0时按天数裁剪尾部"""
+        candles: pdData = await self._request(eMarketId['gcHistory'], self._exName, symbol, timeFrame, days)
+        if days > 0 and not candles.empty():
+            raw = candles.raw()
+            cutoff = raw['candle_begin_time'].iloc[-1] - pd.Timedelta(days=days)
+            candles = pdData(data=raw[raw['candle_begin_time'] >= cutoff].reset_index(drop=True), style='copy')
+        if cover:
+            self._pd = candles
+        return candles
 
-    def historyCandles(self, symbol: str, seTime: list | None = None,timeFrame: str = '5m', cover: bool = False) -> pdData:
-        if not self._exName:
-            raise ValueError("请先通过 delimit 设置交易所名称")
-        fileName = f"{self._exName}_{symbol}"
-        fullPd = pdData(head=kKlineHead)
-        if seTime:
-            if not fullPd.readRange(fileName, seTime[0], seTime[1] if len(seTime) > 1 else None):
-                return fullPd
-        elif not fullPd.readFile(fileName, True):
+    async def getOrderFlow(self, symbol: str, seTime: list | None = None,
+                           timeFrame: str = '5m', utcLocal: bool = True) -> pdData:
+        """获取5m K线并左连接OrderFlow(taker_buy_vol/oi等), 再按需重采样"""
+        candles: pdData = await self._request(eMarketId['gcKline'], self._exName, symbol)
+        ofData: pdData = await self._request(eMarketId['gcOrderFlow'], self._exName, symbol)
+        candles.pfMerge([candles, ofData], key='left')
+        if seTime or timeFrame != '5m':
+            sampled = candles.resample(timeFrame, seTime, offsetUtc=False, utcLocal=utcLocal)
+            candles = pdData(data=sampled, style='copy')
+        return candles
+
+    def historyCandles(self, symbol: str, seTime: list | None = None,
+                       timeFrame: str = '5m', cover: bool = False, utcLocal: bool = True) -> pdData:
+        """只读取本地历史文件"""
+        fullPd = pdData()
+        if not fullPd.readFile(f"{self._exName}_{symbol}", True):
             return fullPd
         if seTime or timeFrame != '5m':
-            sampledDf = fullPd.resample(timeFrame, seTime, offsetUtc=False)
-            fullPd = pdData(head=kKlineHead, data=sampledDf, style='copy')
-        result = pdData(head=kKlineHead, data=fullPd.raw(), style='copy')
+            sampled = fullPd.resample(timeFrame, seTime, offsetUtc=False, utcLocal=utcLocal)
+            result = pdData(data=sampled, style='copy')
+        else:
+            result = pdData(data=fullPd, style='copy')
         if cover:
             self._pd = result
         return result

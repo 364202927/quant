@@ -1,4 +1,4 @@
-import glob,os,json
+import glob, os, json
 from functools import reduce
 from typing import Any
 
@@ -25,9 +25,10 @@ def _mergeObBuckets(series: pd.Series) -> str:
                 merged[k] = v
     return json.dumps(merged, separators=(',', ':')) if merged else np.nan
 
+
 class pdData:
     "pd时间类型数据处理和格式化: 内部(raw)统一存无时区UTC0, 对外 get()/resample() 才转本地时区字符串"
-    
+
     _timeKey = 'candle_begin_time'
     _extraCols = {
         'funding_bps': 'last',
@@ -117,7 +118,6 @@ class pdData:
         if isinstance(values, pd.Series):
             if pd.api.types.is_object_dtype(values) or isinstance(values.dtype, pd.StringDtype):
                 numeric = pd.to_numeric(values, errors='coerce')
-                # 交易所原始K线常把毫秒时间戳以字符串返回(如 '1769903700000')
                 if len(values) and numeric.notna().all() and (numeric.abs() >= 10 ** 11).all():
                     values = numeric
             isMs = pd.api.types.is_numeric_dtype(values)
@@ -238,7 +238,9 @@ class pdData:
 
         return switchFn({'compared': compared, 'left': leftJoin, 'merage': merge}, key=key)
 
-    def resample(self, timeframe: str, seTime: list | None = None, offsetUtc: bool = True) -> pd.DataFrame:
+    def resample(self, timeframe: str, seTime: list | None = None,
+                 offsetUtc: bool = True, utcLocal: bool = True) -> pd.DataFrame:
+        """重采样K线: utcLocal=True 保持本地时区日切; utcLocal=False 按UTC0日切"""
         t = self._timeCol
         offset = pd.Timedelta(hours=utc_now())
         pf = self.raw()
@@ -254,19 +256,19 @@ class pdData:
                 frame[t] = self._toLocalTime(frame[t])
             return frame
 
-        if timeframe == '5m' or pf.empty:
+        if pf.empty:
             return finish(pf.copy())
-        rule = eSampleTs.get(timeframe)
+        isAlready5m = timeframe == '5m' and (len(pf) < 2 or (pf[t].iloc[-1] - pf[t].iloc[-2]) >= pd.Timedelta(minutes=5))
+        if isAlready5m:
+            return finish(pf.copy())
+
+        rule = '5min' if timeframe == '5m' else eSampleTs.get(timeframe)
         if not rule:
             raise ValueError(f'不支持的周期: {timeframe}')
-        isLocal = timeframe in ('1D', '1W', '1M')
+        isLocal = utcLocal and timeframe in ('1D', '1W', '1M')
         pf = pf.assign(**{t: pf[t] + offset}) if isLocal else pf
-
-        agg = {}
-        for col in pf.columns:
-            if col == t:
-                continue
-            agg[col] = self._ohlcvAgg.get(col) or self._extraCols.get(col, 'last')
+        agg = {col: self._ohlcvAgg.get(col) or self._extraCols.get(col, 'last')
+               for col in pf.columns if col != t}
 
         sampled = pf.resample(rule, on=t, closed='left', label='left').agg(agg)
         if isLocal:
@@ -302,10 +304,9 @@ class pdData:
             try:
                 return pd.read_parquet(path, columns=list(columns))
             except (ValueError, KeyError, OSError):
-                pass  # 列缺失/读取失败时回退全列
+                pass
         return loadFile(path)
 
-    # 只读与 [start, end] 重叠的年份文件; 字符串按本地时区处理, Timestamp 视为 UTC(与 resample 一致)
     def readRange(self, fileName: str, start=None, end=None, columns: list[str] | None = None) -> bool:
         if start is None and end is None:
             return self.readFile(fileName, isFull=True)

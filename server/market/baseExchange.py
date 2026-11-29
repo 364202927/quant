@@ -91,7 +91,7 @@ class baseExchange:
             bal = await threadCall(self, self.balance)
             if bal:
                 evtFireAsync(kEvt_Market, eMarketId['balance'], self.get('id'), self.get('title'), bal)
-        except Exception as e:
+        except ccxt.BaseError as e:
             log(f"[{self.get('title')}] 余额刷新失败: {e}")
         finally:
             self._balanceRefreshPending = False
@@ -262,7 +262,8 @@ class baseExchange:
                 .sort_values('candle_begin_time').reset_index(drop=True))
 
     def order(self, typeState: str, symbol: str, totelPrice, amount: float, price: float | None = None,
-              isMarket=False, inForce='GTC', posSide: str | None = None, lv: int = 1, clientOrderId: str | None = None):
+              isMarket=False, inForce='GTC', posSide: str | None = None, lv: int = 1,
+              clientOrderId: str | None = None, stopPrice: float | None = None):
         category, symbolInfo = self.coinInfo(symbol)
         kwargs = {'state': typeState, 'symbol': symbolInfo['id']}
         isSpot = category == kSpot
@@ -284,7 +285,8 @@ class baseExchange:
             kwargs.update(symbol=symbolInfo, totelPrice=totelPrice, amount=amount, price=price, clientOrderId=clientOrderId)
             if isSpot:
                 return
-            kwargs.update(symbol=symbol, lv=lv, posSide=posSide, isMarket=isMarket, inForce=inForce)
+            kwargs.update(symbol=symbol, lv=lv, posSide=posSide, isMarket=isMarket,
+                          inForce=inForce, stopPrice=stopPrice)
             kwargs.pop('totelPrice', None)
 
         def _setCancel():
@@ -379,9 +381,7 @@ class baseExchange:
             try:
                 await asyncio.wait_for(exchange.fetch_balance(), timeout=kWsConnectTimeout)
                 return (exchange, market_type)
-            except asyncio.TimeoutError:
-                log(f"[{self.get('title')}] {market_type} WS连接超时({kWsConnectTimeout}s),跳过该连接")
-            except Exception as e:
+            except (asyncio.TimeoutError, ccxt.BaseError) as e:
                 log(f"[{self.get('title')}] {market_type} WS连接失败: {e},跳过该连接")
             return None
 
@@ -470,11 +470,14 @@ class baseExchange:
     def orderBook(self, symbol: str, limit: int = 5): pass
     def depth(self, symbol: str, limit: int = 500): pass
     def openInterest(self, symbol: str) -> float | None: pass
+    def premiumIndex(self, symbol: str) -> dict | None: return None
     def tickers(self, symbol: str): pass
     def marketTrades(self, symbol: str, limit: int = 500): pass
     def findOrder(self, symbol: str, orderId: str = '', isPos=True, isOpen=False): pass
     def _accPm(self, account, coin) -> float: return 0
-    def _contractOrder(self, state: str, symbol: dict, amount: float, isMarket, inForce, price: float | None = None, lv: int = 1, posSide: str | None = None, clientOrderId: str | None = None): pass
+    def _contractOrder(self, state: str, symbol: dict, amount: float, isMarket, inForce,
+                       price: float | None = None, lv: int = 1, posSide: str | None = None,
+                       clientOrderId: str | None = None, stopPrice: float | None = None): pass
     def _cancelOrder(self, symbol: str, id: str): pass
     def _batchOrders(self, category, orders): pass
     def _trades(self, symbol: str, limit: int = 500) -> list[dict]: pass

@@ -1,17 +1,14 @@
 import json
 import time
 from server.market.baseExchange import *
-from server.market import kPm
+from server.market import kPm, kFullKlineHead, kStopMarket
 from server.utils import log, binanceTimestamp
 
 kMaxLimit = 1000    # 现货最大 K 线
 kfMaxLimit = 1500   # 合约最大 K 线
 kOiMaxLimit = 500   # OI历史单次最大条数
 kOiMaxDaysMs = 29 * 86400 * 1000  # 币安OI历史仅保留30天,取29天安全边界
-kFullKlineHead = (
-    "candle_begin_time", "open", "high", "low", "close", "vol",
-    "quote_vol", "taker_buy_vol", "taker_buy_quote_vol"
-)
+
 
 class BinancePAPI(ccxtpro.binance):
     def handle_balance(self, client, message):
@@ -24,6 +21,7 @@ class BinancePAPI(ccxtpro.binance):
             for key in list(client.futures.keys()):
                 if "balance" in key.lower():
                     client.resolve(snapshot, key)
+
 
 class binance(baseExchange):
     '币安:只支持 现货/统一账号下的u本位'
@@ -130,12 +128,32 @@ class binance(baseExchange):
         return (open_orders, pos_orders) if isPos else open_orders
 
     def _contractOrder(self, state: str, symbol: str, amount: float, isMarket: bool, inForce: str,
-                       price: float | None = None, lv: int = 1, posSide: str | None = None, clientOrderId: str | None = None):
-        category, symbolInfo = self.coinInfo(symbol)
+                       price: float | None = None, lv: int = 1, posSide: str | None = None,
+                       clientOrderId: str | None = None, stopPrice: float | None = None):
+        _, symbolInfo = self.coinInfo(symbol)
         sid = symbolInfo.get('id')
         if self._defaultLv.get(sid) != lv:
             self._ccxt.papiPostUmLeverage(params={'symbol': sid, 'leverage': lv, 'timestamp': binanceTimestamp()})
             self._defaultLv[sid] = lv
+
+        if stopPrice is not None:
+            condParams = {
+                'symbol': sid,
+                'side': state.upper(),
+                'positionSide': posSide,
+                'quantity': amount,
+                'strategyType': kStopMarket if isMarket else 'STOP',
+                'stopPrice': stopPrice,
+                'workingType': 'CONTRACT_PRICE',
+                'timestamp': binanceTimestamp(),
+            }
+            if not isMarket:
+                condParams['price'] = price
+                condParams['timeInForce'] = inForce
+            if clientOrderId:
+                condParams['newClientStrategyId'] = clientOrderId
+            return self._ccxt.papiPostUmConditionalOrder(params=condParams)
+
         params = {
             'symbol': sid,
             'side': state.upper(),
@@ -242,11 +260,27 @@ class binance(baseExchange):
         category, symbolInfo = self.coinInfo(symbol)
         if category == kSpot or symbolInfo is None:
             return None
-        try:
-            rawOi = self._ccxt.fapiPublicGetOpenInterest({'symbol': symbolInfo['id']})
-            return float(rawOi['openInterest'])
-        except (ccxt.BaseError, KeyError, TypeError, ValueError):
+        rawOi = tryCatch(lambda: self._ccxt.fapiPublicGetOpenInterest({'symbol': symbolInfo['id']}))
+        return float(rawOi['openInterest']) if rawOi else None
+
+    # ── 实时预测资金费率与标记价格 (支撑资金费率2H变化方向与基差校验) ──
+    def premiumIndex(self, symbol: str) -> dict | None:
+        category, symbolInfo = self.coinInfo(symbol)
+        if category == kSpot or symbolInfo is None:
             return None
+        raw = tryCatch(lambda: self._ccxt.fapiPublicGetPremiumIndex({'symbol': symbolInfo['id']}))
+        if not raw:
+            return None
+        rate = float(raw.get('lastFundingRate') or 0.0)
+        return {
+            'symbol': symbol,
+            'markPrice': float(raw['markPrice']),
+            'indexPrice': float(raw['indexPrice']),
+            'fundingRate': rate,
+            'fundingBps': rate * 1e4,
+            'nextFundingTime': int(raw['nextFundingTime']),
+            'time': int(raw['time']),
+        }
 
     # ── 监听合约实时强平流 (支撑清算Heatmap) ──
     async def watchLiquidations(self, symbols: list[str]) -> list[dict]:
@@ -266,11 +300,9 @@ class binance(baseExchange):
             origSym = symbolMap.get(item.get('symbol'))
             if not origSym:
                 continue
-            # ccxt 已解析出 side/contracts/price; item['info']['o'] 是订单类型字符串("LIMIT"), 不是订单对象
             side = str(item.get('side') or '').upper()
             qty = float(item.get('contracts') or item.get('amount') or 0.0)
             price = float(item.get('price') or 0.0)
-            # 强平单 direction: SELL代表多头被强平卖出, BUY代表空头被强平买入
             results.append({
                 'symbol': origSym,
                 'liq_long': qty * price if side == 'SELL' else 0.0,
