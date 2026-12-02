@@ -1,12 +1,11 @@
 import asyncio
 from server.core.task import task
 from server.core.timerMsg import timerMgr
-from server.utils import require, path2File, readFile, log, evtConnect,switchFn, kEvt_Engine
+from server.utils import require, path2File, log, evtConnect,switchFn, g_config, kEvt_Engine
 
 
 # kStrategyFile = 'server.strategy.'
 kStrategyFile2 = 'server/strategy/'
-kStartFile = 'assets.config.start.json'  #todo:这里修改
 
 
 class engine:
@@ -125,13 +124,11 @@ class engine:
         await self._newTask(taskList)
 
     # 根据策略文件加载
-    async def loadTaskList(self, file: str = kStartFile) -> None:
-        taskList = []
-        config = readFile(file) #todo:修改
-        for fileName in config:
-            classTab = config[fileName]
-            for i in range(len(classTab)):
-                className = classTab[i]
-                taskList.append(fileName + '.' + className)
+    async def loadTaskList(self, config: dict | None = None) -> None:
+        config = config or g_config.startFiles() or {}
+        taskList = [f"{project}.{className}" for project, classList in config.items() for className in classList]
+        if not taskList:
+            log("start.json 未配置策略,跳过任务加载")
+            return
         log("加载文件：", taskList)
         await self._newTask(taskList)

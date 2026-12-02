@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 from server.indicators.baseIndicators import baseIndicators
 from server.indicators.volume.cvd import cvd
-from server.indicators.derivatives.openInterest import openInterest
+from server.indicators.volume.openInterest import openInterest
 from server.market import eMarketId, kHeatHead, kOfHead, priceStep
 from server.utils import evtFire, evtReturn, kEvt_Market, pdData, log
 
