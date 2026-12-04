@@ -47,8 +47,10 @@ class preTrade:
             total = _bet2Value(assets)
             coinMin = symbolInfo['cost'].get('min')
             total = coinMin if coinMin > total else total
-            if total > assets:
-                return f"{actionLabel}金额不足: {total}, {assetLabel}: {assets}"
+            # 合约按保证金占用校验(名义/杠杆), 现货按金额校验
+            needed = total / max(int(data.get('lv') or 1), 1) if isPm else total
+            if needed > assets:
+                return f"{actionLabel}保证金不足: {needed}, {assetLabel}: {assets}"
             data['consumeCoin'] = coin
             data['totelPrice'] = total
             return None

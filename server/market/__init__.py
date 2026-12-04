@@ -1,12 +1,16 @@
-import math
 from typing import TypedDict
 
 kPm = 'PortfolioMargin'  # 统一账号
-kSpot, kSwap, kCancel, kClose = 'spot', 'swap', 'cancel', 'close'
+kSpot, kSwap, kCancel, kClose,= 'spot', 'swap', 'cancel', 'close'
 kBuy, kSell, kFind = 'buy', 'sell', 'find'
 kMarket, kLimit, kStopMarket = 'MARKET', 'LIMIT', 'STOP_MARKET'
 kFuture, kDelivery = 'future', 'delivery'
 kLong, kShort = 'LONG', 'SHORT'
+kAmendStop = 'amendStop'
+
+# 止损校验硬边界: oms 兜底, 策略侧只能收紧不能放宽
+kMinStopPct, kMaxStopPct = 0.001, 0.25   # 止损偏离参考价的允许区间
+kMaxMarginUse = 0.8                      # 止损距离×杠杆上限, 保证止损先于强平触发
 
 # 标准表头定义
 kKlineHead = ("candle_begin_time", "open", "high", "low", "close", "vol")
@@ -24,18 +28,6 @@ kHeatHead = (
     "quote_vol", "taker_buy_vol", "taker_buy_quote_vol",
     "oi", "oi_val", "ob_bids", "ob_asks"
 )
-
-
-def priceStep(price: float) -> float:
-    """按价格量级取固定档位: BTC 76k≈50, ETH 3k≈2, DOGE 0.2≈0.0001"""
-    target = max(abs(price) * 0.0005, 1e-8)
-    magnitude = 10 ** math.floor(math.log10(target))
-    for factor in (1.0, 2.0, 2.5, 5.0, 10.0):
-        if target <= factor * magnitude:
-            return round(factor * magnitude, 10)
-    return round(10 * magnitude, 10)
-
-
 # ccxt 统一后的订单失败终态
 kOrderFailedStatuses: tuple[str, ...] = (
     'cancel', 'canceled', 'cancelled', 'rejected', 'expired', 'failed'
@@ -74,6 +66,9 @@ eMarketId = {
     'gcHistory':      1311,     # 获取长周期历史K线(a/b/c加载并纳入统一落盘)
     'gcLatestPrice':  1312,     # 获取最新成交价
     'gcPremiumIndex': 1313,     # 获取实时预测资金费率与标记价格
+    'gMarketKline': 1314,  # 直连 marketMgr 拉取临时 1m K 线
+    'gStopOrders': 1315,   # 直连 marketMgr 查询活动条件止损单
+    'gRiskGate': 1316,     # 查询账户级熔断状态(是否允许开仓)
 }
 
 # oms下单优先度
@@ -81,13 +76,15 @@ kPriority_ForceClose = 0
 kPriority_Cancel     = 1
 kPriority_Normal     = 5
 
+from server.utils.science import priceStep
 from server.market.baseExchange import baseExchange
 from server.market.marketMgr import marketMgr
 
 __all__ = [
     'kPm', 'kSpot', 'kSwap', 'kFuture', 'kDelivery',
     'kBuy', 'kSell', 'kFind', 'kMarket', 'kLimit', 'kStopMarket',
-    'kLong', 'kShort',
+    'kLong', 'kShort', 'kAmendStop',
+    'kMinStopPct', 'kMaxStopPct', 'kMaxMarginUse',
     'kKlineHead', 'kFullKlineHead', 'kOfHead', 'kHeatHead', 'priceStep',
     'kOrderFailedStatuses',
     'eMarketId',

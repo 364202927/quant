@@ -1,4 +1,4 @@
-import asyncio
+import asyncio,time
 import json
 import math
 from typing import Any, Coroutine
@@ -14,6 +14,9 @@ from server.utils import (
     kEvt_GetTime, kEvt_Market, kEvt_Time, pdData, switchFn,
     timeFrame2Float, warn, log, err, threadCall, spawnTask
 )
+
+kWsKlineTimeframe = '1m'
+kLatestPriceMaxAgeSec = 5.0
 
 kFileType = '.parquet'
 kOfSuffix = '_of'
@@ -84,7 +87,8 @@ class storageSubscribe:
         self._exchanges: dict[str, baseExchange] = {}
         self._buffer: dict[str, dict[str, dict[str, Any]]] = {}
         self._history: dict[tuple[str, str, str], pdData] = {}
-        self._latest: dict[tuple[str, str], pd.DataFrame] = {}
+        # self._latest: dict[tuple[str, str], pd.DataFrame] = {}
+        self._latestPriceSlot: dict[tuple[str, str], tuple[float, float]] = {}  # (price, ts)
         self._watchSymbols: dict[tuple[str, str], set[str]] = {}
         self._watchOfSymbols: dict[str, set[str]] = {}
         self._watchTasks: dict[tuple[str, str], asyncio.Task] = {}
@@ -110,21 +114,17 @@ class storageSubscribe:
             return None
 
         return switchFn({
-            eMarketId['scKline']:        lambda: self._subscribe(args[1], enableOf=False),
-            eMarketId['scOrderFlow']:    lambda: self._subscribe(args[1], enableOf=True),
-            eMarketId['gcKline']:        lambda: self._waitData(args[1], args[2], isOf=False),
-            eMarketId['gcOrderFlow']:    lambda: self._waitData(args[1], args[2], isOf=True),
-            eMarketId['gcFunding']:      lambda: self._fundingData(args[1], args[2], args[3]),
-            eMarketId['gcHeat']:         lambda: self._waitHeatData(args[1], args[2]),
-            eMarketId['gcHeatInfo']:     lambda: self._heatInfo(args[1], args[2]),
-            eMarketId['gcRawKline']:     lambda: self._rawKlineData(
-                args[1], args[2], args[3], args[4] if len(args) > 4 else [], args[5] if len(args) > 5 else 0
-            ),
-            eMarketId['gcHistory']:      lambda: self._historyData(
+            eMarketId['scKline']: lambda: self._subscribe(args[1], enableOf=False),
+            eMarketId['scOrderFlow']: lambda: self._subscribe(args[1], enableOf=True),
+            eMarketId['gcKline']: lambda: self._waitData(args[1], args[2], isOf=False),
+            eMarketId['gcOrderFlow']: lambda: self._waitData(args[1], args[2], isOf=True),
+            eMarketId['gcFunding']: lambda: self._fundingData(args[1], args[2], args[3]),
+            eMarketId['gcHeat']: lambda: self._waitHeatData(args[1], args[2]),
+            eMarketId['gcHeatInfo']: lambda: self._heatInfo(args[1], args[2]),
+            eMarketId['gcHistory']: lambda: self._historyData(
                 args[1], args[2], args[3], args[4] if len(args) > 4 else 0
             ),
-            eMarketId['gcLatestPrice']:  lambda: self._latestPrice(args[1], args[2]),
-            eMarketId['gcPremiumIndex']: lambda: self._premiumIndexData(args[1], args[2]),
+            eMarketId['gcLatestPrice']: lambda: self._latestPrice(args[1], args[2]),
         }, key=id)
 
     def _handleTimeEvt(self, id: Any, args: tuple) -> Any:
@@ -213,19 +213,17 @@ class storageSubscribe:
         if symbols:
             self._liqTasks[canonical] = self._startTask(
                 self._watchLiqLoop(canonical, self._exchanges[canonical], symbols),
-                f"强平WS监听 {canonical}"
-            )
-
+                f"强平WS监听 {canonical}")
+    #订阅1m的币价更新
     async def _watchLoop(self, canonical: str, exchange: baseExchange, category: str, symbols: list[str]) -> None:
         delay = 5.0
         while True:
             try:
-                updates = await exchange.watchKlines(category, symbols, kKlineTimeframe)
+                updates = await exchange.watchKlines(category, symbols, kWsKlineTimeframe)
                 delay = 5.0
+                nowTs = time.time()
                 for symbol, candle in updates.items():
-                    formatted = pdData(head=kKlineHead)
-                    formatted.format([candle[:6]], style='candle')
-                    self._latest[(canonical, symbol)] = formatted.raw()
+                    self._latestPriceSlot[(canonical, symbol)] = (float(candle[4]), nowTs)
                 if not updates:
                     await asyncio.sleep(0.1)
             except asyncio.CancelledError:
@@ -434,10 +432,6 @@ class storageSubscribe:
             if diff_Pdtime(slot['kLine'].raw(-1, 'candle_begin_time')) >= 3 * timeFrame2Float(kKlineTimeframe):
                 self._scheduleRefresh(canonical, exchange, symbol, initial=True)
                 continue
-            latest = self._latest.pop((canonical, symbol), None)
-            if not slot['enableOf'] and latest is not None and slot['kLine'] is not None:
-                slot['kLine'].pfConcat(latest)
-                continue
             await self._fallback(canonical, exchange, symbol)
 
     async def _updateAll(self) -> None:
@@ -492,14 +486,6 @@ class storageSubscribe:
         slot['heatEnd'] = heat.raw(-1, 'candle_begin_time')
         slot['heatReady'].set()
 
-    async def _rawKlineData(self, exName: str, symbol: str, timeframe: str, seTime: list, limit: int = 0) -> pdData:
-        """透传拉取原始K线(不入缓存、不落盘), 供kLine按需处理(如1m)"""
-        _, exchange = self._canonicalExchange(exName)
-        frame = await self._fetchKline(exchange, symbol, seTime, limit, timeframe=timeframe)
-        if frame is None:
-            return pdData(head=kFullKlineHead)
-        return pdData(head=kFullKlineHead, data=frame, style='copy')
-
     async def _historyData(self, exName: str, symbol: str, timeframe: str, days: int = 0) -> pdData:
         """长周期历史数据: a.读本地全量 -> b.无旧数据拉交易所最大量(或days天) -> c.本地+增量合并"""
         canonical, exchange = self._canonicalExchange(exName)
@@ -524,17 +510,13 @@ class storageSubscribe:
                     cache.pfConcat(frame)
         return pdData(head=kFullKlineHead, data=cache.raw(), style='copy')
 
-    async def _latestPrice(self, exName: str, symbol: str) -> float | None:
-        canonical, exchange = self._canonicalExchange(exName)
-        latest = self._latest.get((canonical, symbol))
-        if latest is not None and not latest.empty:
-            return float(latest['close'].iloc[-1])
-        ticker = await self._safeApi(exchange, exchange.tickers, symbol)
-        return float(ticker['price']) if ticker and ticker.get('price') is not None else None
-
-    async def _premiumIndexData(self, exName: str, symbol: str) -> dict | None:
-        _, exchange = self._canonicalExchange(exName)
-        return await self._safeApi(exchange, exchange.premiumIndex, symbol)
+    def _latestPrice(self, exName: str, symbol: str) -> float | None:
+        canonical, _ = self._canonicalExchange(exName)
+        slot = self._latestPriceSlot.get((canonical, symbol))
+        if slot is None:
+            return None
+        price, ts = slot
+        return price if (time.time() - ts) <= kLatestPriceMaxAgeSec else None
 
     def _heatInfo(self, exName: str, symbol: str) -> dict:
         canonical, _ = self._canonicalExchange(exName)

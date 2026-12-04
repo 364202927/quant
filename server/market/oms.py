@@ -1,9 +1,11 @@
 import copy
+import math
 import re
 from decimal import Decimal, ROUND_DOWN
 from typing import Any, Callable
 from server.utils import evtConnect, evtFireAsync, kEvt_Market, log, switchFn, evtReturn, slit, division,inRange,warn,generateId,threadCall,spawnTask
-from server.market import eMarketId, kSpot, kSwap, kBuy, kSell,kPm,kClose,kCancel,kLong,kShort
+from server.market import (eMarketId, kSpot, kSwap, kBuy, kSell,kPm,kClose,kCancel,
+                           kLong,kShort,kAmendStop,kMinStopPct,kMaxStopPct,kMaxMarginUse)
 from server.market.baseExchange import baseExchange
 
 class oms:
@@ -270,6 +272,10 @@ class oms:
         direction = data.get('dir', '')
         isPm = orderType == kSwap
 
+        # 移止损单没有金额/数量, 只需要价格归一化与合法性校验
+        if orderType == kAmendStop:
+            return await self._checkStop(data)
+
         # 1. 校验 + 准备参数 (价格/数量)
         result = await self._checkOrder(data, isPm)
         if result is not True:
@@ -277,27 +283,34 @@ class oms:
         if orderType == kCancel:
             return True
 
+        # 2. 开仓附带止损: 归一化成绝对价并校验合法性
+        if isPm and data.get('stopPrice') is not None:
+            result = await self._checkStop(data)
+            if result is not True:
+                return result
+
         if data.get('_replaceOrder'):
             self._ensureClientOrderId(data)
             return True
 
-        # 2. 余额处理
+        # 3. 余额处理
         if direction == kClose or (direction == kSell and not isPm):
             self._close(data)
         else:
-            # 买入/开仓: 扣减 consumeCoin 余额
+            # 买入/开仓: 合约按保证金占用(名义/杠杆)扣减, 现货按金额扣减
             fixTotel = (data.get('price') or 0) * (data.get('amount') or 0) or data.get('totelPrice', 0)
             if isPm:
                 key, consumeCoin = kPm, 'free'
                 money = self._localCoin(data.get('exName'), isPm).get(consumeCoin, 0) * 0.9
+                fixTotel = float(fixTotel) / max(int(data.get('lv') or 1), 1)
             else:
                 key, consumeCoin = 'total', data.get('consumeCoin', 'USDT')
                 money = self._localCoin(data.get('exName'), isPm, key=key).get(consumeCoin, 0)
             if money < fixTotel:
-                return f"下单金额不足: {fixTotel}, 可用: {money}"
+                return f"下单保证金不足: {fixTotel}, 可用: {money}"
             self._deduct(data, key, consumeCoin, fixTotel)
 
-        # 3. 生成幂等id,供WS回报匹配
+        # 4. 生成幂等id,供WS回报匹配
         self._ensureClientOrderId(data)
         return True
 
@@ -328,6 +341,59 @@ class oms:
         target = (book['asks'] if isBuy else book['bids']) if aggressive else (book['bids'] if isBuy else book['asks'])
         order = min(max(order, 0), len(target) - 1)
         return target[order][0]
+
+    # ── 止损: 归一化成绝对价 + 合法性校验。开仓单用限价/盘口, 移止损用盘口 ──
+    async def _checkStop(self, data: dict) -> bool | str:
+        side, symbol = data.get('posSide'), data.get('symbol', '')
+        if side not in (kLong, kShort):
+            return f"止损缺少有效posSide: {symbol}"
+        ex = self._getEx(data.get('exName', '')) if self._getEx else None
+        if ex is None:
+            return f"未找到交易所: {data.get('exName', '')}"
+        refPrice = float(data.get('price') or data.get('_refPrice') or 0) or await self._BBO(
+            ex, symbol, kBuy if side == kLong else kSell, 0, True)
+        if not refPrice or refPrice <= 0:
+            return f"无法获取止损参考价: {symbol}"
+        stopPx = self._parseStop(ex, symbol, side, data.get('stopPrice'), refPrice)
+        reason = self._validateStop(side, refPrice, stopPx, int(data.get('lv') or 1))
+        if reason is not True:
+            return reason
+        data['stopPrice'] = stopPx
+        return True
+
+    # 百分比止损转绝对价, 再按交易所价格步进取整
+    def _parseStop(self, ex: baseExchange, symbol: str, side: str, raw: object, refPrice: float) -> float:
+        if isinstance(raw, str) and raw.strip().endswith('%'):
+            pct = float(raw.strip()[:-1]) / 100.0
+            price = refPrice * (1.0 - pct) if side == kLong else refPrice * (1.0 + pct)
+        else:
+            price = float(raw)
+        return self._roundPrice(ex, symbol, price)
+
+    def _roundPrice(self, ex: baseExchange, symbol: str, price: float) -> float:
+        _, info = ex.coinInfo(symbol)
+        step = (info or {}).get('priceStep')
+        if not step:
+            return round(price, 4)
+        stepVal = float(step)
+        if stepVal >= 1:
+            return round(price, int(stepVal))
+        decimals = max(0, -int(math.floor(math.log10(stepVal))))
+        return round(round(price / stepVal) * stepVal, decimals)
+
+    # 通过返回True, 拦截返回原因; lv 用于拦截"止损未到先爆仓"的极端止损
+    def _validateStop(self, side: str, refPrice: float, stopPrice: float, lv: int = 1) -> bool | str:
+        if refPrice <= 0 or stopPrice <= 0:
+            return '参考价或止损价非正'
+        wrongSide = stopPrice >= refPrice if side == kLong else stopPrice <= refPrice
+        if wrongSide:
+            return f"止损方向错误: side={side} stop={stopPrice} ref={refPrice}"
+        distPct = abs(refPrice - stopPrice) / refPrice
+        if not kMinStopPct <= distPct <= kMaxStopPct:
+            return f"止损偏离越界: {distPct:.4%}, 允许 {kMinStopPct:.2%}~{kMaxStopPct:.2%}"
+        if distPct * max(lv, 1) >= kMaxMarginUse:
+            return f"止损距离×杠杆越界: {distPct:.2%}×{lv} >= {kMaxMarginUse:.0%}"
+        return True
 
     # 在 {exId: {account: {...}}} 快照里按 account 名找出对应字典
     def _findAccount(self, snapshot: dict, exName: str) -> dict:
@@ -462,12 +528,16 @@ class oms:
                                          not data.get('isMarket', False))
             data['price'] = orderPrice
 
-        # 计算数量
-        if amount is None and orderPrice and direction != kClose:
-            amount = division(totelPrice, orderPrice, step)
+        # 计算数量: 市价单没有限价时用盘口价折算, 但只用于算量, 不写入 data['price']
+        refPrice = orderPrice
+        if refPrice is None and ex and data.get('isMarket') and amount is None:
+            refPrice = await self._BBO(ex, symbol, direction, 0, True)
+            data['_refPrice'] = refPrice
+        if amount is None and refPrice and direction != kClose:
+            amount = division(totelPrice, refPrice, step)
             data['amount'] = amount
-        if amount and orderPrice and direction != kClose:
-            data['totelPrice'] = orderPrice * amount
+        if amount and refPrice and direction != kClose:
+            data['totelPrice'] = refPrice * amount
 
         # 校验取值范围
         if symbolInfo:

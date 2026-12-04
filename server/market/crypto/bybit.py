@@ -351,3 +351,65 @@ class bybit(baseExchange):
         if symbol:
             params['symbol'] = symbol
         return tryCatch(lambda: self._ccxt.privatePostV5OrderCancelAll(params=params))
+
+    @staticmethod
+    def _bybitPosIdx(posSide: str) -> int:
+        return 1 if posSide == kLong else 2
+
+    def stopOrder(self, symbol: str, posSide: str, amount: float,
+                  stopPrice: float, lv: int = 1) -> dict | None:
+        category, sid = self._getCategory(symbol)
+        params = {
+            'category': category,
+            'symbol': sid,
+            'side': self._closeSide(posSide).capitalize(),
+            'orderType': kMarket,
+            'qty': str(amount),
+            'triggerPrice': str(stopPrice),
+            'triggerDirection': 2 if posSide == kLong else 1,
+            'reduceOnly': True,
+            'positionIdx': self._bybitPosIdx(posSide),
+            'orderFilter': 'StopOrder',
+        }
+        return self._ccxt.privatePostV5OrderCreate(params=params)
+
+    def findStopOrder(self, symbol: str = '', orderId: str = '') -> list[dict]:
+        category, sid = self._getCategory(symbol) if symbol else (kLinear, '')
+        params = {'category': category, 'orderFilter': 'StopOrder'}
+        if sid:
+            params['symbol'] = sid
+        if orderId:
+            params['orderId'] = str(orderId)
+        rt = tryCatch(lambda: self._ccxt.privateGetV5OrderRealtime(params=params)) or {}
+        rows = rt.get('result', {}).get('list', [])
+        return [{
+            'orderId': str(o.get('orderId') or ''),
+            'symbol': o.get('symbol', ''),
+            'posSide': kLong if int(o.get('positionIdx') or 0) == 1 else kShort,
+            'stopPrice': float(o.get('triggerPrice') or 0.0),
+            'amount': float(o.get('qty') or 0.0),
+        } for o in rows]
+
+    def amendStopOrder(self, symbol: str, posSide: str, stopPrice: float,
+                       amount: float = 0.0, orderId: str = '') -> dict | None:
+        existing = [o for o in self.findStopOrder(symbol, orderId) if o['posSide'] == posSide]
+        if not existing:
+            return self.stopOrder(symbol, posSide, amount, stopPrice) if amount > 0 else None
+        category, sid = self._getCategory(symbol)
+        params = {
+            'category': category,
+            'symbol': sid,
+            'orderId': existing[0]['orderId'],
+            'triggerPrice': str(stopPrice),
+        }
+        return self._ccxt.privatePostV5OrderAmend(params=params)
+
+    def cancelStopOrder(self, symbol: str, orderId: str = '') -> object:
+        category, sid = self._getCategory(symbol)
+        targets = [orderId] if orderId else [o['orderId'] for o in self.findStopOrder(symbol)]
+        results = []
+        for oid in targets:
+            results.append(self._ccxt.privatePostV5OrderCancel(params={
+                'category': category, 'symbol': sid, 'orderId': oid, 'orderFilter': 'StopOrder'
+            }))
+        return results

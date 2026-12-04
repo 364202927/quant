@@ -132,7 +132,7 @@ class binance(baseExchange):
                        clientOrderId: str | None = None, stopPrice: float | None = None):
         _, symbolInfo = self.coinInfo(symbol)
         sid = symbolInfo.get('id')
-        if self._defaultLv.get(sid) != lv:
+        if lv and self._defaultLv.get(sid) != lv:
             self._ccxt.papiPostUmLeverage(params={'symbol': sid, 'leverage': lv, 'timestamp': binanceTimestamp()})
             self._defaultLv[sid] = lv
 
@@ -339,3 +339,78 @@ class binance(baseExchange):
 
     def _wsListen(self) -> list[tuple]:
         return [(self._ccxtSpot, 'SPOT'), (self._ccxtUm, 'UM_FUTURE')]
+
+    def stopOrder(self, symbol: str, posSide: str, amount: float, stopPrice: float, lv: int = 1) -> dict | None:
+        _, symbolInfo = self.coinInfo(symbol)
+        sid = symbolInfo['id']
+        if self._defaultLv.get(sid) != lv:
+            self._ccxt.papiPostUmLeverage(params={'symbol': sid, 'leverage': lv, 'timestamp': binanceTimestamp()})
+            self._defaultLv[sid] = lv
+        # 双向持仓按 positionSide 反向平仓实现只减仓，不传 reduceOnly 防 -1106
+        params = {
+            'symbol': sid,
+            'side': self._closeSide(posSide).upper(),
+            'positionSide': posSide,
+            'quantity': amount,
+            'strategyType': kStopMarket,
+            'stopPrice': stopPrice,
+            'workingType': 'CONTRACT_PRICE',
+            'timestamp': binanceTimestamp(),
+        }
+        return self._ccxt.papiPostUmConditionalOrder(params=params)
+
+    def findStopOrder(self, symbol: str = '', orderId: str = '') -> list[dict]:
+        params = {'timestamp': binanceTimestamp()}
+        sid = ''
+        if symbol:
+            _, symbolInfo = self.coinInfo(symbol)
+            sid = symbolInfo['id']
+            params['symbol'] = sid
+        rows = tryCatch(lambda: self._ccxt.papiGetUmConditionalOpenOrders(params=params)) or []
+        targetId = str(orderId) if orderId else ''
+        result: list[dict] = []
+        for item in rows:
+            oid = str(item.get('strategyId') or '')
+            if targetId and oid != targetId:
+                continue
+            if sid and item.get('symbol') != sid:
+                continue
+            result.append({
+                'orderId': oid,
+                'symbol': item.get('symbol', ''),
+                'posSide': item.get('positionSide', ''),
+                'stopPrice': float(item.get('stopPrice') or 0.0),
+                'amount': float(item.get('origQty') or 0.0),
+            })
+        return result
+
+    def amendStopOrder(self, symbol: str, posSide: str, stopPrice: float,amount: float = 0.0, orderId: str = '') -> dict | None:
+        existing = [o for o in self.findStopOrder(symbol, orderId) if o['posSide'] == posSide]
+        qty = amount
+        if qty <= 0 and existing:
+            qty = existing[0]['amount']
+        if qty <= 0:
+            _, positions = self.findOrder(symbol, isPos=True, isOpen=False)
+            matched = next((p for p in positions if p['side'] == posSide), None)
+            qty = float(matched['amount']) if matched else 0.0
+        if qty <= 0:
+            return None
+        # 先挂新止损 -> 确认成功 -> 再撤旧止损，消除裸奔空窗
+        newOrder = self.stopOrder(symbol, posSide, qty, stopPrice)
+        if not newOrder or not newOrder.get('strategyId'):
+            return None
+        for old in existing:
+            if old['orderId'] != str(newOrder['strategyId']):
+                self.cancelStopOrder(symbol, old['orderId'])
+        return newOrder
+
+    def cancelStopOrder(self, symbol: str, orderId: str = '') -> object:
+        _, symbolInfo = self.coinInfo(symbol)
+        sid = symbolInfo['id']
+        if orderId:
+            return self._ccxt.papiDeleteUmConditionalOrder(
+                params={'symbol': sid, 'strategyId': orderId, 'timestamp': binanceTimestamp()}
+            )
+        return self._ccxt.papiDeleteUmAllConditionalOpenOrders(
+            params={'symbol': sid, 'timestamp': binanceTimestamp()}
+        )

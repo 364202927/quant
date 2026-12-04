@@ -68,8 +68,7 @@ class okx(baseExchange):
         return rt
 
     # spot现货，swap永续，future期权              symbol:BTC-USD-SWAP #BTC/USDT
-    def _marketKline(self, symbol: str, beginTime: int | None, endTime: int | None,
-                     timeframe: str = '5m', limit: int = 0) -> pd.DataFrame | None:
+    def _marketKline(self, symbol: str, beginTime: int | None, endTime: int | None, timeframe: str = '5m', limit: int = 0) -> pd.DataFrame | None:
         category, newSymbol = slit(symbol, '_')
         params = {'instId': newSymbol,
                   'bar': timeframe,  # [1m/3m/5m/15m/30m/1H/2H/4H]
@@ -90,3 +89,57 @@ class okx(baseExchange):
         pdata = pdData()
         pdata.format(kLineData['data'], style='candle')
         return pdata.raw()
+
+    def _instId(self, symbol: str) -> str:
+        _, info = self.coinInfo(symbol)
+        return info['id'] if info else slit(symbol, '_')[1]
+
+    def stopOrder(self, symbol: str, posSide: str, amount: float, stopPrice: float, lv: int = 1) -> dict | None:
+        instId = self._instId(symbol)
+        params = {
+            'instId': instId,
+            'tdMode': 'cross',
+            'side': self._closeSide(posSide),
+            'posSide': posSide.lower(),
+            'ordType': 'conditional',
+            'sz': str(amount),
+            'slTriggerPx': str(stopPrice),
+            'slOrdPx': '-1',
+            'reduceOnly': True,
+        }
+        return self._ccxt.privatePostTradeOrderAlgo(params=params)
+
+    def findStopOrder(self, symbol: str = '', orderId: str = '') -> list[dict]:
+        params = {'ordType': 'conditional', 'instType': 'SWAP'}
+        if symbol:
+            params['instId'] = self._instId(symbol)
+        if orderId:
+            params['algoId'] = str(orderId)
+        rt = tryCatch(lambda: self._ccxt.privateGetTradeOrdersAlgoPending(params=params)) or {}
+        return [{
+            'orderId': str(o.get('algoId') or ''),
+            'symbol': o.get('instId', ''),
+            'posSide': str(o.get('posSide') or '').upper(),
+            'stopPrice': float(o.get('slTriggerPx') or 0.0),
+            'amount': float(o.get('sz') or 0.0),
+        } for o in rt.get('data', [])]
+
+    def amendStopOrder(self, symbol: str, posSide: str, stopPrice: float, amount: float = 0.0, orderId: str = '') -> dict | None:
+        existing = [o for o in self.findStopOrder(symbol, orderId) if o['posSide'] == posSide]
+        if not existing:
+            return self.stopOrder(symbol, posSide, amount, stopPrice) if amount > 0 else None
+        params = {
+            'instId': self._instId(symbol),
+            'algoId': existing[0]['orderId'],
+            'newSlTriggerPx': str(stopPrice),
+            'newSlOrdPx': '-1',
+        }
+        return self._ccxt.privatePostTradeAmendAlgos(params=params)
+
+    def cancelStopOrder(self, symbol: str, orderId: str = '') -> object:
+        instId = self._instId(symbol)
+        targets = [orderId] if orderId else [o['orderId'] for o in self.findStopOrder(symbol)]
+        if not targets:
+            return []
+        payload = [{'instId': instId, 'algoId': oid} for oid in targets]
+        return self._ccxt.privatePostTradeCancelAlgos(params=payload)

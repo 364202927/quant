@@ -1,6 +1,6 @@
 import asyncio
-from server.utils import g_config, require, log, evtConnect, evtFire, kEvt_Market, switchFn, spawnTask
-from server.market import eMarketId
+from server.utils import g_config, require, log, evtConnect, evtFire, kEvt_Market, switchFn, spawnTask,pdData,threadCall
+from server.market import eMarketId,kFullKlineHead
 from server.market.baseExchange import baseExchange
 from server.market.gateway import gateway
 from server.market.oms import oms
@@ -18,7 +18,7 @@ class marketMgr(extInterface):
         self.__exTasks: list = []
         self.__gwTasks: list = []
         self.__preTrade = preTrade()
-        self.__circuitBreaker = circuitBreaker()
+        self.__circuitBreaker = circuitBreaker(self.get)
         self.ready = asyncio.Event()   # 所有交易所 wsReady 后置位,供 launcher 延迟 task init 使用
         self.initExchange()
         # oms 的本地余额快照来自 initExchange 里 fire 的 balance 事件,构造顺序不能颠倒
@@ -55,21 +55,45 @@ class marketMgr(extInterface):
     def get(self, keyName: str = ""):
         if not keyName:
             return self.__exchangeMgr
-        return self.__exchangeMgr.get(keyName)
+        ex = self.__exchangeMgr.get(keyName)
+        if ex is not None:
+            return ex
+        return next((v for v in self.__exchangeMgr.values() if v.get('id') == keyName), None)
 
     # ── 事件处理 ──
     def evtProcess(self, key, *args):
         id_ = args[0]
+
         def _submit():
             data = args[1] if len(args) > 1 else {}
-            exName = data.get('exName', '')
-            gw = self.__gateways.get(exName)
+            gw = self.__gateways.get(data.get('exName', ''))
             if not gw:
-                log(f"[marketMgr] 未找到交易所: {exName}")
+                log(f"[marketMgr] 未找到交易所: {data.get('exName', '')}")
                 return
             gw.submit(data)
 
-        switchFn({eMarketId['submit']: _submit}, key=id_)
+        async def _marketKline():
+            ex = self.get(args[1])
+            if ex is None:
+                return #pdData(head=kFullKlineHead)
+            seTime = args[4] if len(args) > 4 else []
+            limit = args[5] if len(args) > 5 else 300
+            frame = await threadCall(ex, ex.getKline, args[2], seTime, args[3], limit)
+            # return pdData(head=kFullKlineHead) if frame is None or frame.empty else pdData(head=kFullKlineHead, data=frame, style='copy')
+            return pdData(head=kFullKlineHead, data=frame, style='copy')
+
+        async def _stopOrders():
+            ex = self.get(args[1])
+            if ex is None:
+                return []
+            return await threadCall(ex, ex.findStopOrder, args[2] if len(args) > 2 else '')
+
+        return switchFn({
+            eMarketId['submit']: _submit,
+            eMarketId['gMarketKline']: _marketKline,
+            eMarketId['gStopOrders']: _stopOrders,
+            eMarketId['gRiskGate']: lambda: self.__circuitBreaker.gate(args[1] if len(args) > 1 else ''),
+        }, key=id_)
 
     # ── 运行 ──
     async def run(self) -> None:
@@ -78,9 +102,10 @@ class marketMgr(extInterface):
             return
         self.__exTasks = [spawnTask(ex.run(), name=f"exchange:{name}") for name, ex in self.__exchangeMgr.items()]
         self.__gwTasks = [spawnTask(gw.run(), name=f"gateway:{name}") for name, gw in self.__gateways.items()]
+        self.__cbTask = spawnTask(self.__circuitBreaker.run(), name="circuitBreaker")
         await asyncio.gather(*[ex.wsReady.wait() for ex in self.__exchangeMgr.values()])
         self.ready.set()
-        await asyncio.gather(*self.__exTasks, *self.__gwTasks)
+        await asyncio.gather(*self.__exTasks, *self.__gwTasks, self.__cbTask)
 
     # ── 停机: 先排空在途订单再关WS,顺序不能颠倒(否则未提交的订单直接丢失) ──
     async def shutdown(self, timeout: float = 10.0) -> None:
