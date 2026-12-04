@@ -22,7 +22,7 @@ class openInterest(baseIndicators):
         return self.calculate(data)
 
     def apply(self, df: pd.DataFrame) -> None:
-        """原地计算OI系列列(供独立调用与orderFlow复用)"""
+        """原地计算OI系列列(供独立与组合调用)"""
         if 'oi' not in df.columns:
             raise KeyError("计算OI指标缺少必要列: oi")
 

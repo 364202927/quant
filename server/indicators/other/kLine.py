@@ -31,10 +31,13 @@ class kLine(baseIndicators):
         return request
 
     async def getCandles(self, symbol: str, seTime: list | None = None, timeFrame: str = '5m', cover: bool = True, utcLocal: bool = True) -> pdData:
-        """统一K线出口: 1m走纯内存透传不落盘; >=5m从5m共享缓存重采样"""
         if timeFrame == '1m':
             limit = 0 if seTime else 300
-            candles: pdData = await self._request(eMarketId['gcRawKline'], self._exName, symbol, '1m', seTime or [], limit)
+            req = evtReturn(kEvt_Market, 'marketMgr', eMarketId['gMarketKline'],
+                            self._exName, symbol, '1m', seTime or [], limit)
+            if req is None:
+                raise RuntimeError('marketMgr 未启动')
+            candles: pdData = await req
             if cover:
                 self._pd = candles
             return candles
@@ -47,8 +50,7 @@ class kLine(baseIndicators):
             self._pd = candles
         return candles
 
-    async def getHistory(self, symbol: str, timeFrame: str = '1D',
-                         days: int = 0, cover: bool = False) -> pdData:
+    async def getHistory(self, symbol: str, timeFrame: str = '1D', days: int = 0, cover: bool = False) -> pdData:
         """获取长周期历史K线(1D/1h等), days>0时按天数裁剪尾部"""
         candles: pdData = await self._request(eMarketId['gcHistory'], self._exName, symbol, timeFrame, days)
         if days > 0 and not candles.empty():
@@ -59,8 +61,7 @@ class kLine(baseIndicators):
             self._pd = candles
         return candles
 
-    async def getOrderFlow(self, symbol: str, seTime: list | None = None,
-                           timeFrame: str = '5m', utcLocal: bool = True) -> pdData:
+    async def getOrderFlow(self, symbol: str, seTime: list | None = None, timeFrame: str = '5m', utcLocal: bool = True) -> pdData:
         """获取5m K线并左连接OrderFlow(taker_buy_vol/oi等), 再按需重采样"""
         candles: pdData = await self._request(eMarketId['gcKline'], self._exName, symbol)
         ofData: pdData = await self._request(eMarketId['gcOrderFlow'], self._exName, symbol)
@@ -70,8 +71,7 @@ class kLine(baseIndicators):
             candles = pdData(data=sampled, style='copy')
         return candles
 
-    def historyCandles(self, symbol: str, seTime: list | None = None,
-                       timeFrame: str = '5m', cover: bool = False, utcLocal: bool = True) -> pdData:
+    def historyCandles(self, symbol: str, seTime: list | None = None, timeFrame: str = '5m', cover: bool = False, utcLocal: bool = True) -> pdData:
         """只读取本地历史文件"""
         fullPd = pdData()
         if not fullPd.readFile(f"{self._exName}_{symbol}", True):

@@ -30,7 +30,7 @@ class cvd(baseIndicators):
         return pdData(data=pf, style='copy')
 
     def apply(self, df: pd.DataFrame, useTa: bool = True) -> None:
-        """原地计算CVD系列列(供独立调用与orderFlow复用)"""
+        """原地计算CVD系列列(供独立与组合调用)"""
         if 'taker_buy_vol' not in df.columns or 'vol' not in df.columns:
             raise KeyError("计算CVD缺少必要列: taker_buy_vol / vol")
 

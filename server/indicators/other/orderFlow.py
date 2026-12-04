@@ -3,26 +3,21 @@ import math
 import numpy as np
 import pandas as pd
 from server.indicators.baseIndicators import baseIndicators
-from server.indicators.volume.cvd import cvd
-from server.indicators.volume.openInterest import openInterest
 from server.market import eMarketId, kHeatHead, kOfHead, priceStep
-from server.utils import evtFire, evtReturn, kEvt_Market, pdData, log
+from server.utils import evtFire, evtReturn, kEvt_Market, pdData, warn
 
 
 class orderFlow(baseIndicators):
-    """OrderFlow聚合与热力指标: 组合CVD/OI, 专注盘口深度Heatmap与清算爆仓Heatmap"""
+    """OrderFlow聚合与热力指标: 消费外部已算好的cvd/oi列, 专注盘口深度Heatmap与清算爆仓Heatmap"""
 
     def init(self):
         self._exName: str | None = None
         self._pd = pdData(head=kOfHead)
-        self._cvd = cvd()
-        self._oi = openInterest()
         self._depthMatrix: pd.DataFrame = pd.DataFrame()
         self._depthGrid: dict | None = None
         self._liqGrid: dict | None = None
         self._liqPools: dict[str, dict[float, float]] = {'long_liq': {}, 'short_liq': {}}
         self._params = {
-            'cvdWin': 20, 'absorbVolMult': 1.5, 'absorbBodyRatio': 0.3,
             'leverages': (10, 25, 50, 100), 'levWeights': (0.15, 0.35, 0.35, 0.15),
             'mmr': 0.005, 'depthWindow': 0, 'liqWindow': 0, 'liqSample': 12,
             'gridStart': 0, 'gridInterval': 0, 'gridTopRows': 30, 'depthTopRows': 30,
@@ -31,11 +26,6 @@ class orderFlow(baseIndicators):
     def delimit(self, exName: str = '', symbols: list[str] | None = None, **kWargs):
         if kWargs:
             self._params.update(kWargs)
-            self._cvd.delimit(
-                rollWin=self._params['cvdWin'],
-                absorbVolMult=self._params['absorbVolMult'],
-                absorbBodyRatio=self._params['absorbBodyRatio'],
-            )
         if exName and symbols:
             self._exName = exName
             evtFire(kEvt_Market, eMarketId['scOrderFlow'], {exName: symbols})
@@ -94,15 +84,15 @@ class orderFlow(baseIndicators):
         return heatData
 
     def calculate(self, pdObj: pdData | pd.DataFrame | None = None, grids: bool = True) -> pdData:
-        targetDf = self._prepareInput(pdObj)
         self._depthGrid = None
         self._liqGrid = None
+        targetDf = (self._pd if pdObj is None else pdObj).copy()
         if targetDf.empty:
             return pdData(data=targetDf, style='copy')
-        if {'taker_buy_vol', 'vol'}.issubset(targetDf.columns):
-            self._cvd.apply(targetDf, useTa=True)
-        if 'oi' in targetDf.columns:
-            self._oi.apply(targetDf)
+        missing = [col for col in ('cvd', 'oi') if col not in targetDf.columns]
+        if missing:
+            warn(f'[orderFlow] 输入缺少指标列{missing}, 请先计算cvd与openInterest指标')
+            return pdData(data=targetDf, style='copy')
         if grids:
             self._calcDepthHeatmap(targetDf)
             self._calcLiqHeatmap(targetDf)
@@ -124,19 +114,6 @@ class orderFlow(baseIndicators):
 
     def liqGrid(self) -> dict | None:
         return self._liqGrid
-
-    def _prepareInput(self, pdObj: pdData | pd.DataFrame | None) -> pd.DataFrame:
-        if pdObj is None:
-            return self._pd.raw().copy()
-        incomingDf = pdObj.raw().copy() if isinstance(pdObj, pdData) else pdObj.copy()
-        if 'taker_buy_vol' not in incomingDf.columns and not self._pd.empty() and len(incomingDf) >= 2:
-            dtSec = (incomingDf['candle_begin_time'].iloc[-1] - incomingDf['candle_begin_time'].iloc[-2]).total_seconds()
-            tfMap = {300: '5m', 900: '15m', 1800: '30m', 3600: '1h', 14400: '4h', 86400: '1D', 604800: '1W'}
-            tf = tfMap.get(int(dtSec), '5m')
-            ofSource = self._pd.resample(tf, offsetUtc=False) if tf != '5m' else self._pd.raw()
-            tempPd = pdData(head=incomingDf.columns.tolist(), data=incomingDf, style='copy')
-            return tempPd.pfMerge([tempPd, ofSource], key='compared')
-        return incomingDf
 
     @staticmethod
     def _barSeconds(df: pd.DataFrame) -> int:
@@ -264,7 +241,7 @@ class orderFlow(baseIndicators):
         }
 
     def _calcLiqHeatmap(self, df: pd.DataFrame) -> None:
-        if not {'high', 'low', 'close', 'oi'}.issubset(df.columns):
+        if not {'high', 'low', 'close'}.issubset(df.columns):
             return
         leverages, weights, mmr = self._params['leverages'], self._params['levWeights'], self._params['mmr']
         liqWindow, gridInterval = int(self._params['liqWindow']), int(self._params['gridInterval'])
