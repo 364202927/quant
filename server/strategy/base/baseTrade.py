@@ -1,6 +1,3 @@
-"""交易基类 - 声明下单接口，由 realTrade(实盘) / testTrade(回测) 实现，策略代码两端通用"""
-
-
 class baseTrade:
     """交易基类
 
@@ -40,16 +37,18 @@ class baseTrade:
     # ── 合约 ──
     def openLong(self, symbol: str, totelPrice: float | str,
                  orderBook: int = 0, price: float | None = None,
-                 lv: int = 0,
-                 inForce: str = 'GTC', exName: list[str] | None = None) -> None:
-        """合约开多, totelPrice 为名义金额, 保证金=金额/lv"""
+                 lv: int = 0, inForce: str = 'GTC',
+                 exName: list[str] | None = None,
+                 stopPrice: str | float = '20%') -> None:
+        """合约开多, 强制附带止损(支持 'xx%' 或固定价格)"""
         raise NotImplementedError
 
     def openShort(self, symbol: str, totelPrice: float | str,
                   orderBook: int = 0, price: float | None = None,
-                  lv: int = 0,
-                  inForce: str = 'GTC', exName: list[str] | None = None) -> None:
-        """合约开空, totelPrice 为名义金额, 保证金=金额/lv"""
+                  lv: int = 0, inForce: str = 'GTC',
+                  exName: list[str] | None = None,
+                  stopPrice: str | float = '20%') -> None:
+        """合约开空, 强制附带止损(支持 'xx%' 或固定价格)"""
         raise NotImplementedError
 
     def closePos(self, symbol: str, dir: str,
@@ -57,5 +56,10 @@ class baseTrade:
                  price: float | None = None, lv: int = 0,
                  inForce: str = 'GTC',
                  exName: list[str] | None = None) -> None:
-        """合约平仓, dir=kLong/kShort/'all', 默认平全部持仓"""
+        """合约平仓, dir 必须显式指定 kLong/kShort; 要平两边就调用两次"""
+        raise NotImplementedError
+
+    def amendStop(self, symbol: str, dir: str, stopPrice: float | str,
+                  exName: list[str] | None = None) -> None:
+        """移动合约止损价(不提供撤止损接口)"""
         raise NotImplementedError

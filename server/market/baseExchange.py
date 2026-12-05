@@ -485,3 +485,20 @@ class baseExchange:
 
     def _marketKline(self, symbol: str, beginTime: int | None, endTime=None, timeframe: str = '5m', limit: int = 1000):
         return self._ccxt.fetch_ohlcv(symbol=symbol, timeframe=timeframe, since=beginTime, limit=limit)
+
+    def _closeSide(self, posSide: str) -> str:
+        return kSell if posSide == kLong else kBuy
+
+    #止损单的操作
+    def stopOrder(self, symbol: str, posSide: str, amount: float, stopPrice: float, lv: int = 1) -> dict | None:
+        raise NotImplementedError
+    # 开仓后确保有止损: 默认每次新挂; 子类可覆盖为"已有则跳过"
+    def ensureStop(self, symbol: str, posSide: str, stopPrice: float, amount: float = 0.0, lv: int = 1) -> dict | None:
+        return self.stopOrder(symbol, posSide, amount, stopPrice, lv)
+    # 查询失败返回None(与"没有止损"的[]区分), 调用方不能把失败当成空
+    def findStopOrder(self, symbol: str = '', orderId: str = '') -> list[dict] | None:
+        return []
+    def amendStopOrder(self, symbol: str, posSide: str, stopPrice: float, amount: float = 0.0, orderId: str = '') -> dict | None:
+        raise NotImplementedError
+    def cancelStopOrder(self, symbol: str, orderId: str = '', posSide: str = '') -> object:
+        raise NotImplementedError

@@ -163,23 +163,22 @@ class testTrade(baseTrade):
     def openShort(self, symbol, totelPrice, orderBook=0, price=None, lv=0, inForce='GTC', exName=None):
         self._openOrder(-1, symbol, totelPrice, lv)
 
-    # totelPrice: 'bet:N'=平 N% 持仓; 数字=按金额折算数量并封顶
+    # totelPrice: 'bet:N'=平当前持仓的 N%; 数字=按金额折算数量并封顶
     def closePos(self, symbol, dir, totelPrice='bet:100', orderBook=0, price=None, lv=0, inForce='GTC', exName=None):
+        if dir not in (kLong, kShort):
+            raise ValueError(f"closePos 必须显式指定 {kLong}/{kShort}, 收到: {dir!r}")
         if self._blown:
             return
         px, idx = self._px, self._idx
         self._settleFunding(idx)
-        # 'all' 时按轨迹先后平仓,与 backTest 同一时刻事件按 traj_id 排序的口径一致
-        dirs = sorted((kLong, kShort) if dir == 'all' else (dir,), key=lambda d: self._openTraj.get(d, -1))
-        for d in dirs:
-            pos = self._positions.get(_SIDE.get(d))
-            if pos is None or pos["symbol"] != symbol:
-                continue
-            if isinstance(totelPrice, str) and totelPrice.startswith('bet:'):
-                qty = pos["qty"] * min(float(totelPrice[4:]), 100) / 100
-            else:
-                qty = min(pos["qty"], float(totelPrice) / px)
-            self._exit(pos, px, idx, qty, lv or None)
+        pos = self._positions.get(_SIDE.get(dir))
+        if pos is None or pos["symbol"] != symbol:
+            return
+        if isinstance(totelPrice, str) and totelPrice.startswith('bet:'):
+            qty = pos["qty"] * min(float(totelPrice[4:]), 100) / 100
+        else:
+            qty = min(pos["qty"], float(totelPrice) / px)
+        self._exit(pos, px, idx, qty, lv or None)
         self.checkLiquidation(px, idx)
 
     # ── 现货: 按金额买入、按比例卖出,lv 固定 1 ──

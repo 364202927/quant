@@ -2,7 +2,7 @@ import json
 import time
 from server.market.baseExchange import *
 from server.market import kPm, kFullKlineHead, kStopMarket
-from server.utils import log, binanceTimestamp
+from server.utils import log, err, generateId, binanceTimestamp
 
 kMaxLimit = 1000    # 现货最大 K 线
 kfMaxLimit = 1500   # 合约最大 K 线
@@ -340,77 +340,123 @@ class binance(baseExchange):
     def _wsListen(self) -> list[tuple]:
         return [(self._ccxtSpot, 'SPOT'), (self._ccxtUm, 'UM_FUTURE')]
 
+    def ensureStop(self, symbol: str, posSide: str, stopPrice: float, amount: float = 0.0, lv: int = 1) -> dict | None:
+        # closePosition 止损单始终覆盖该方向全部持仓; 加仓不重复挂, 移动止损才换价
+        existing = self.findStopOrder(symbol)
+        if existing is None:
+            return None
+        matched = next((o for o in existing if o['posSide'] == posSide), None)
+        return matched or self.stopOrder(symbol, posSide, amount, stopPrice, lv)
+
     def stopOrder(self, symbol: str, posSide: str, amount: float, stopPrice: float, lv: int = 1) -> dict | None:
         _, symbolInfo = self.coinInfo(symbol)
         sid = symbolInfo['id']
-        if self._defaultLv.get(sid) != lv:
-            self._ccxt.papiPostUmLeverage(params={'symbol': sid, 'leverage': lv, 'timestamp': binanceTimestamp()})
-            self._defaultLv[sid] = lv
-        # 双向持仓按 positionSide 反向平仓实现只减仓，不传 reduceOnly 防 -1106
+        # 双向持仓按 positionSide 反向平仓, closePosition=true 自带只减仓;
+        # 不传 quantity/reduceOnly, 数量由触发时的实际持仓决定
         params = {
             'symbol': sid,
             'side': self._closeSide(posSide).upper(),
             'positionSide': posSide,
-            'quantity': amount,
-            'strategyType': kStopMarket,
-            'stopPrice': stopPrice,
+            'type': kStopMarket,
+            'algoType': 'CONDITIONAL',
+            'triggerPrice': stopPrice,
+            'closePosition': 'true',
             'workingType': 'CONTRACT_PRICE',
+            'newOrderRespType': 'RESULT',
+            'clientAlgoId': generateId(),
             'timestamp': binanceTimestamp(),
         }
-        return self._ccxt.papiPostUmConditionalOrder(params=params)
+        return self._ccxt.papiPostUmAlgoOrder(params=params)
 
-    def findStopOrder(self, symbol: str = '', orderId: str = '') -> list[dict]:
+    def findStopOrder(self, symbol: str = '', orderId: str = '') -> list[dict] | None:
         params = {'timestamp': binanceTimestamp()}
         sid = ''
         if symbol:
             _, symbolInfo = self.coinInfo(symbol)
             sid = symbolInfo['id']
             params['symbol'] = sid
-        rows = tryCatch(lambda: self._ccxt.papiGetUmConditionalOpenOrders(params=params)) or []
+        try:
+            rows = self._ccxt.papiGetUmAlgoOpenAlgoOrders(params=params)
+        except ccxt.BaseError as exception:
+            err(f"[binance] 查询止损失败 {symbol}: {exception}")
+            return None
+        if rows is None:
+            return None
         targetId = str(orderId) if orderId else ''
         result: list[dict] = []
         for item in rows:
-            oid = str(item.get('strategyId') or '')
+            if item.get('algoType') not in (None, '', 'CONDITIONAL'):
+                continue
+            oid = str(item.get('algoId') or '')
             if targetId and oid != targetId:
                 continue
             if sid and item.get('symbol') != sid:
                 continue
             result.append({
                 'orderId': oid,
+                'clientOrderId': str(item.get('clientAlgoId') or ''),
                 'symbol': item.get('symbol', ''),
                 'posSide': item.get('positionSide', ''),
-                'stopPrice': float(item.get('stopPrice') or 0.0),
-                'amount': float(item.get('origQty') or 0.0),
+                'stopPrice': float(item.get('triggerPrice') or 0.0),
+                'amount': float(item.get('quantity') or 0.0),
+                'closePosition': str(item.get('closePosition') or '').lower() == 'true',
             })
         return result
 
-    def amendStopOrder(self, symbol: str, posSide: str, stopPrice: float,amount: float = 0.0, orderId: str = '') -> dict | None:
-        existing = [o for o in self.findStopOrder(symbol, orderId) if o['posSide'] == posSide]
-        qty = amount
-        if qty <= 0 and existing:
-            qty = existing[0]['amount']
-        if qty <= 0:
+    def amendStopOrder(self, symbol: str, posSide: str, stopPrice: float, amount: float = 0.0, orderId: str = '') -> dict | None:
+        existing = self.findStopOrder(symbol, orderId)
+        if existing is None:
+            err(f"[binance] 查询止损失败, 跳过移止损: {symbol} {posSide}")
+            return None
+        sameSide = [o for o in existing if o['posSide'] == posSide]
+        # 无持仓时不新挂止损, 只清理同向残留; 避免平仓后留下会误杀新仓的空止损
+        try:
             _, positions = self.findOrder(symbol, isPos=True, isOpen=False)
-            matched = next((p for p in positions if p['side'] == posSide), None)
-            qty = float(matched['amount']) if matched else 0.0
-        if qty <= 0:
+        except ccxt.BaseError as exception:
+            err(f"[binance] 查询持仓失败, 跳过移止损 {symbol} {posSide}: {exception}")
             return None
-        # 先挂新止损 -> 确认成功 -> 再撤旧止损，消除裸奔空窗
-        newOrder = self.stopOrder(symbol, posSide, qty, stopPrice)
-        if not newOrder or not newOrder.get('strategyId'):
+        if not any(p['side'] == posSide for p in positions):
+            for old in sameSide:
+                try:
+                    self.cancelStopOrder(symbol, old['orderId'], posSide)
+                except ccxt.BaseError as exception:
+                    err(f"[binance] 清理残留止损失败 {symbol} {old['orderId']}: {exception}")
             return None
-        for old in existing:
-            if old['orderId'] != str(newOrder['strategyId']):
-                self.cancelStopOrder(symbol, old['orderId'])
+        # 先挂新价 -> 确认成功 -> 再撤同向旧单, 消除裸奔空窗
+        newOrder = self.stopOrder(symbol, posSide, 0.0, stopPrice)
+        newId = str(newOrder.get('algoId') or '') if isinstance(newOrder, dict) else ''
+        if not newId:
+            err(f"[binance] 新止损未返回algoId, 保留旧单: {symbol} {posSide}")
+            return None
+        for old in sameSide:
+            if old['orderId'] == newId:
+                continue
+            try:
+                self.cancelStopOrder(symbol, old['orderId'], posSide)
+            except ccxt.BaseError as exception:
+                err(f"[binance] 撤旧止损失败 {symbol} {old['orderId']}: {exception}")
         return newOrder
 
-    def cancelStopOrder(self, symbol: str, orderId: str = '') -> object:
+    def cancelStopOrder(self, symbol: str, orderId: str = '', posSide: str = '') -> object:
         _, symbolInfo = self.coinInfo(symbol)
         sid = symbolInfo['id']
         if orderId:
-            return self._ccxt.papiDeleteUmConditionalOrder(
-                params={'symbol': sid, 'strategyId': orderId, 'timestamp': binanceTimestamp()}
+            return self._ccxt.papiDeleteUmAlgoOrder(
+                params={'symbol': sid, 'algoId': orderId, 'timestamp': binanceTimestamp()}
             )
-        return self._ccxt.papiDeleteUmAllConditionalOpenOrders(
-            params={'symbol': sid, 'timestamp': binanceTimestamp()}
-        )
+        if not posSide:
+            return self._ccxt.papiDeleteUmAlgoAllOpenOrders(
+                params={'symbol': sid, 'timestamp': binanceTimestamp()}
+            )
+        stops = self.findStopOrder(symbol)
+        if stops is None:
+            err(f"[binance] 查询止损失败, 跳过撤单: {symbol} {posSide}")
+            return None
+        results = []
+        for stop in stops:
+            if stop['posSide'] != posSide or not stop['orderId']:
+                continue
+            results.append(self._ccxt.papiDeleteUmAlgoOrder(
+                params={'symbol': sid, 'algoId': stop['orderId'], 'timestamp': binanceTimestamp()}
+            ))
+        return results

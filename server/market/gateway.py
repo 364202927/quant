@@ -1,4 +1,5 @@
 import asyncio
+import ccxt
 from itertools import count
 from server.utils import log, warn, err, evtFire, evtFireAsync, kEvt_Market, kEvt_Time, threadCall
 from server.market import (
@@ -92,8 +93,15 @@ class gateway:
 
     async def _sendAmendStop(self, item: dict) -> None:
         symbol, posSide = item.get('symbol', ''), item.get('posSide', '')
-        rt = await threadCall(self._ex, self._ex.amendStopOrder, symbol, posSide, item['stopPrice'])
-        log(f"[gateway:{self._exName}] 移动止损完成 {symbol} {posSide} -> {item['stopPrice']} res={bool(rt)}")
+        try:
+            rt = await threadCall(self._ex, self._ex.amendStopOrder, symbol, posSide, item['stopPrice'])
+        except ccxt.BaseError as exception:
+            err(f"[gateway:{self._exName}] 移动止损失败 {symbol} {posSide}: {exception}")
+            return
+        if not rt:
+            warn(f"[gateway:{self._exName}] 移动止损未确认 {symbol} {posSide} -> {item['stopPrice']}")
+            return
+        log(f"[gateway:{self._exName}] 移动止损完成 {symbol} {posSide} -> {item['stopPrice']}")
 
     async def _send(self, item: dict) -> None:
         def _orderId(result: object) -> str:
@@ -144,16 +152,30 @@ class gateway:
         evtFireAsync(kEvt_Market, eMarketId['orderAccepted'], item)
         evtFire(kEvt_Time, 'subscribe', ['5s'], False)
 
-        # 串行挂载只减仓原生硬止损
+        # 串行确保只减仓硬止损; 已有则跳过, 止损失败不回写开仓结果
         if isContractOpen:
             filledQty = float(result.get('filled') or result.get('executedQty')
                               or result.get('origQty') or item.get('amount') or 0.0)
             stopPx = float(item['stopPrice'])
-            stopRes = await threadCall(
-                self._ex, self._ex.stopOrder, symbol, item['posSide'], filledQty, stopPx, item.get('lv', 1)
-            )
-            log(f"[gateway:{self._exName}] 已挂只减仓止损 {symbol} qty={filledQty} stop={stopPx} id={_orderId(stopRes)}")
+            try:
+                stopRes = await threadCall(
+                    self._ex, self._ex.ensureStop, symbol, item['posSide'], stopPx, filledQty, item.get('lv', 1)
+                )
+            except ccxt.BaseError as exception:
+                err(f"[gateway:{self._exName}] 挂止损失败 {symbol} {item['posSide']}: {exception}")
+            else:
+                if stopRes:
+                    log(f"[gateway:{self._exName}] 止损已就绪 {symbol} {item['posSide']} "
+                        f"stop={stopPx} id={_orderId(stopRes)}")
+                else:
+                    warn(f"[gateway:{self._exName}] 止损未确认 {symbol} {item['posSide']}, 等待巡检补挂")
 
-        # 全平仓收尾时清理残留条件止损单
-        if item.get('type') == kSwap and item.get('dir') == kClose and item.get('totelPrice') == 'bet:100':
-            await threadCall(self._ex, self._ex.cancelStopOrder, symbol)
+        # 全平仓收尾时清理本方向残留止损; 不能按 symbol 全撤, 否则会误杀另一方向
+        if (item.get('type') == kSwap and item.get('dir') == kClose
+                and (item.get('_closeAll') or item.get('totelPrice') == 'bet:100')):
+            try:
+                rt = await threadCall(self._ex, self._ex.cancelStopOrder, symbol, '', item.get('posSide', ''))
+                if rt is None:
+                    warn(f"[gateway:{self._exName}] 撤止损未确认 {symbol} {item.get('posSide', '')}")
+            except ccxt.BaseError as exception:
+                err(f"[gateway:{self._exName}] 撤止损失败 {symbol} {item.get('posSide', '')}: {exception}")

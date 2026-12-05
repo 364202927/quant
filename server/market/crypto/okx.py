@@ -136,9 +136,13 @@ class okx(baseExchange):
         }
         return self._ccxt.privatePostTradeAmendAlgos(params=params)
 
-    def cancelStopOrder(self, symbol: str, orderId: str = '') -> object:
+    def cancelStopOrder(self, symbol: str, orderId: str = '', posSide: str = '') -> object:
         instId = self._instId(symbol)
-        targets = [orderId] if orderId else [o['orderId'] for o in self.findStopOrder(symbol)]
+        if orderId:
+            targets = [orderId]
+        else:
+            targets = [o['orderId'] for o in self.findStopOrder(symbol)
+                       if not posSide or o['posSide'] == posSide]
         if not targets:
             return []
         payload = [{'instId': instId, 'algoId': oid} for oid in targets]

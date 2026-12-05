@@ -404,9 +404,13 @@ class bybit(baseExchange):
         }
         return self._ccxt.privatePostV5OrderAmend(params=params)
 
-    def cancelStopOrder(self, symbol: str, orderId: str = '') -> object:
+    def cancelStopOrder(self, symbol: str, orderId: str = '', posSide: str = '') -> object:
         category, sid = self._getCategory(symbol)
-        targets = [orderId] if orderId else [o['orderId'] for o in self.findStopOrder(symbol)]
+        if orderId:
+            targets = [orderId]
+        else:
+            targets = [o['orderId'] for o in self.findStopOrder(symbol)
+                       if not posSide or o['posSide'] == posSide]
         results = []
         for oid in targets:
             results.append(self._ccxt.privatePostV5OrderCancel(params={

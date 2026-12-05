@@ -77,6 +77,9 @@ class preTrade:
                 return reason
 
         elif orderType == kSwap and direction == kClose:
+            posSide = data.get('posSide')
+            if posSide not in (kLong, kShort):
+                return f"平仓方向必须显式指定 {kLong}/{kShort}: {posSide}"
             taskName = data.get('taskName', '')
             querySymbol = symbolInfo.get('id')
             positions = evtReturn(kEvt_Market, 'storageOrders', eMarketId['gPosit'], 'task', querySymbol, taskName)
@@ -93,14 +96,9 @@ class preTrade:
         return True
 
     def _matchTaskPosition(self, positions: list[dict], posSide: str | None) -> bool:
-        if posSide in ('all', '', None):
-            return bool(positions)
-        if posSide == kLong:
-            target = 'long'
-        elif posSide == kShort:
-            target = 'short'
-        else:
-            target = posSide.lower()
+        if not positions or posSide not in (kLong, kShort):
+            return False
+        target = 'long' if posSide == kLong else 'short'
         return any(item.get('dir') == target for item in positions)
 
     def _passList(self) -> list[str]:

@@ -1,4 +1,5 @@
 import asyncio
+import ccxt
 import time
 from collections import deque
 from server.utils import evtReturn, kEvt_Market, log, warn, err, threadCall
@@ -121,8 +122,11 @@ class circuitBreaker:
         try:
             await threadCall(ex, ex.order, state, symbol, None, amount,
                              isMarket=True, posSide=side, lv=int(pos.get('lv') or 0))
-            await threadCall(ex, ex.cancelStopOrder, symbol)
         except Exception as exception:      # 单仓失败不影响其余仓位
             err(f'[circuitBreaker] 强平失败 {symbol} {side}: {exception}')
             return
+        try:
+            await threadCall(ex, ex.cancelStopOrder, symbol, '', side)
+        except ccxt.BaseError as exception:  # 平仓已成交, 撤止损失败只记日志
+            err(f'[circuitBreaker] 强平后撤止损失败 {symbol} {side}: {exception}')
         log(f'[circuitBreaker] 强平 {symbol} {side} amount={amount}')

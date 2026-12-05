@@ -295,7 +295,9 @@ class oms:
 
         # 3. 余额处理
         if direction == kClose or (direction == kSell and not isPm):
-            self._close(data)
+            reason = self._close(data)
+            if reason is not True:
+                return reason
         else:
             # 买入/开仓: 合约按保证金占用(名义/杠杆)扣减, 现货按金额扣减
             fixTotel = (data.get('price') or 0) * (data.get('amount') or 0) or data.get('totelPrice', 0)
@@ -485,6 +487,8 @@ class oms:
                 positions = positions[exName]
                 data['_positions'] = positions
             target = data.get('posSide')
+            if target not in (kLong, kShort):
+                return f"平仓方向必须显式指定 {kLong}/{kShort}: {target}"
             pos = self._targetPosition(positions, target)
             if not pos:
                 return f"未找到持仓方向: {symbol} {target}"
@@ -549,42 +553,63 @@ class oms:
         return True
 
     # ── 平仓/卖出 ──
-    def _close(self, data: dict) -> None:
+    def _close(self, data: dict) -> bool | str:
         direction = data.get('dir', '')
         isPm = data.get('type', '') == kSwap
         # 卖现货: 扣减币余额
         if direction == kSell and not isPm:
             consumeCoin = data.get('consumeCoin', '')
             self._deduct(data, 'free', consumeCoin, data.get('amount', 0))
-            return
-        # 平仓合约: 从持仓数据设置反向
+            return True
+        # 平仓合约: 从持仓数据设置反向, 数量按 bet 百分比折算
         positions = data.pop('_positions', [])
         data.pop('_orderLookupDir', None)
-        if positions:
-            target = data.get('posSide')
-            pos = self._targetPosition(positions, target)
-            if not pos:
-                warn(f"未找到可平仓方向: {data.get('symbol', '')} {target}")
-                return
-            posSide = pos.get('side', '')
-            if posSide == kLong:
-                data['posSide'] = kLong
-                data['orderDir'] = kSell
-            elif posSide == kShort:
-                data['posSide'] = kShort
-                data['orderDir'] = kBuy
-            data['amount'] = float(pos.get('amount', data.get('amount', 0)))
-            data['_positionOrderIDs'] = pos.get('orderIDs') or [pos.get('orderID', '')]
+        if not positions:
+            return f"未找到可平仓持仓: {data.get('symbol', '')}"
+        target = data.get('posSide')
+        if target not in (kLong, kShort):
+            return f"平仓方向必须显式指定 {kLong}/{kShort}: {target}"
+        pos = self._targetPosition(positions, target)
+        if not pos:
+            return f"未找到可平仓方向: {data.get('symbol', '')} {target}"
+        posSide = pos.get('side', '')
+        if posSide == kLong:
+            data['posSide'] = kLong
+            data['orderDir'] = kSell
+        elif posSide == kShort:
+            data['posSide'] = kShort
+            data['orderDir'] = kBuy
+        else:
+            return f"持仓方向无效: {data.get('symbol', '')} {posSide}"
+        total = float(pos.get('amount') or 0)
+        step = (data.get('coinInfo') or {}).get('step')
+        amount = self._closeAmount(data.get('totelPrice'), total, step)
+        if amount <= 0:
+            return f"平仓数量无效: {data.get('symbol', '')} total={total} totelPrice={data.get('totelPrice')}"
+        data['amount'] = amount
+        data['_closeAll'] = amount >= total
+        data['_positionOrderIDs'] = pos.get('orderIDs') or [pos.get('orderID', '')]
+        log(f"[oms] 合约平仓 {data.get('symbol', '')} {posSide} "
+            f"amount={amount}/{total} totelPrice={data.get('totelPrice')}")
+        return True
+
+    # bet:xx 按当前持仓百分比折算, 其他写法保持全平; 向下取整到 step
+    def _closeAmount(self, totelPrice: object, total: float, step: float | int | None) -> float:
+        if total <= 0:
+            return 0.0
+        target = total
+        if isinstance(totelPrice, str) and totelPrice.startswith('bet:'):
+            try:
+                target = total * float(totelPrice[4:]) / 100.0
+            except ValueError:
+                return 0.0
+        target = min(max(target, 0.0), total)
+        return self._floorAmount(target, step)
 
     def _targetPosition(self, positions: list[dict], target: str | None) -> dict:
-        if not positions:
+        if target not in (kLong, kShort):
             return {}
-        if target in ('all', '', None):
-            return positions[0]
-        for item in positions:
-            if item.get('side') == target:
-                return item
-        return {}
+        return next((item for item in positions if item.get('side') == target), {})
 
     def _floorAmount(self, amount: float, step: float | int | None) -> float:
         if not step:

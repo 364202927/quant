@@ -1,6 +1,7 @@
 import json
 import numpy as np
 from server.strategy.base.testCTA import *
+from server.market import kLong, kShort
 from server.utils.science import canOrder
 
 class demoVwap(testCTA, testTrade):
@@ -114,7 +115,8 @@ class demoVwap(testCTA, testTrade):
         pf = self._bf.raw()
         # 期末仍有持仓按最后一根收盘价平掉, 与 backTest 期末强平口径一致
         self.feed(float(pf["close"].iloc[-1]), len(pf) - 1)
-        self.closePos(self.TRADE_SYMBOL, "all", lv=self.LEVERAGE)
+        if self._position:
+            self.closePos(self.TRADE_SYMBOL, kLong if self._position > 0 else kShort, lv=self.LEVERAGE)
         tra = self.getTrajectories()
         summarize = self.backTest.calculateTa(self._bf, self.getRecords())
         print("bf:", self._bf.get())
