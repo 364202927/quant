@@ -28,6 +28,17 @@ kHeatTimeframe = '1m'
 kDepthLevels = 1000
 kDepthStepRatio = 5
 kColdStartOfBars = 1500
+kMergeTimeframes = ('1W', '1M')  # 周/月线由本地原始5m合并, 不向交易所单独取周期
+
+
+def _mergeRawHistory(baseFile: str, timeframe: str) -> pdData:
+    """用本地落盘的全量原始数据合并周/月线(交易所不提供该周期的增量边界)"""
+    raw = pdData(head=kFullKlineHead)
+    raw.readFile(baseFile, isFull=True)
+    if raw.empty():
+        warn(f"[subscribe] 本地无原始数据, 无法合并{timeframe}: {baseFile}")
+        return pdData(head=kFullKlineHead)
+    return pdData(head=kFullKlineHead, data=raw.resample(timeframe, offsetUtc=False), style='copy')
 
 
 def _compressDepth(depthRaw: dict | None) -> tuple[str, str]:
@@ -371,8 +382,9 @@ class storageSubscribe:
             target = ofDf if ofDf is not None else (ofCache.raw() if not ofCache.empty() else None)
             if target is not None and (bidsJson != '{}' or asksJson != '{}'):
                 for col, value in (('ob_bids', bidsJson), ('ob_asks', asksJson)):
-                    if col not in target.columns:
-                        target[col] = np.nan
+                    # 缺列/被pdData用np.nan补成float64时先转object, 否则写入JSON字符串会抛TypeError
+                    if col not in target.columns or pd.api.types.is_numeric_dtype(target[col]):
+                        target[col] = pd.Series(np.nan, index=target.index, dtype=object)
                     target.loc[target.index[-1], col] = value
             if ofDf is not None:
                 ofCache.pfConcat(ofDf)
@@ -487,8 +499,10 @@ class storageSubscribe:
         slot['heatReady'].set()
 
     async def _historyData(self, exName: str, symbol: str, timeframe: str, days: int = 0) -> pdData:
-        """长周期历史数据: a.读本地全量 -> b.无旧数据拉交易所最大量(或days天) -> c.本地+增量合并"""
+        """长周期历史数据: 周/月线由本地原始数据合并; 其余周期 a.读本地全量 -> b.无旧数据拉交易所最大量(或days天) -> c.本地+增量合并"""
         canonical, exchange = self._canonicalExchange(exName)
+        if timeframe in kMergeTimeframes:
+            return await asyncio.to_thread(_mergeRawHistory, f"{canonical}_{symbol}", timeframe)
         key = (canonical, symbol, timeframe)
         cache = self._history.get(key)
         if cache is None:

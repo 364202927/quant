@@ -5,6 +5,8 @@ import pandas as pd
 from server.core.engine import engine
 from server.indicators.other.kLine import kLine
 from server.indicators.other.orderFlow import orderFlow
+from server.indicators.volume.cvd import cvd
+from server.indicators.volume.openInterest import openInterest
 from server.market import eMarketId, kOfHead
 from server.utils import switchFn,evtConnect, evtReturn, rtWeb,evtFire,kEvt_Web,kEvt_Engine,kEvt_Market,log,pdData
 from server.utils.fileConfig import g_config
@@ -203,7 +205,7 @@ class msgHandler:
         kl = kLine()
         self._safeDelimit(kl, exName, [symbol])
         of = orderFlow()
-        self._safeDelimit(of, exName, [symbol], cvdWin=20,
+        self._safeDelimit(of, exName, [symbol],
                           depthWindow=self.DEPTH_WINDOW, liqWindow=self.LIQ_WINDOW)
         candles, isHistory = await self._loadCandles(kl, symbol, start, end, latest, after)
         if candles.empty():
@@ -331,7 +333,7 @@ class msgHandler:
         kl = kLine()
         self._safeDelimit(kl, exName, [symbol])
         of = orderFlow()
-        self._safeDelimit(of, exName, [symbol], cvdWin=20,
+        self._safeDelimit(of, exName, [symbol],
                           depthWindow=0, liqWindow=0,
                           gridStart=int(start.value // 10 ** 9),
                           gridInterval=interval,
@@ -431,8 +433,18 @@ class msgHandler:
 
     @staticmethod
     def _gridCalculate(of, frame: pdData) -> None:
+        msgHandler._applyFlow(frame)
         of._pd = frame
         of.calculate(frame)
+
+    # orderFlow只消费cvd/oi指标列, 行情页在计算前补齐(阻塞计算, 调用方放线程池)
+    @staticmethod
+    def _applyFlow(frame: pdData) -> None:
+        raw = frame.raw()
+        if raw.empty or not {'taker_buy_vol', 'vol', 'oi'}.issubset(raw.columns):
+            return
+        cvd().apply(raw, useTa=True)
+        openInterest().apply(raw)
 
     @staticmethod
     def _sliceFrame(frame: pd.DataFrame, start, end) -> pd.DataFrame:
@@ -470,7 +482,9 @@ class msgHandler:
     # 合并帧裁剪 + 深度/清算数据组装 (阻塞计算, 调用方放线程池)
     def _finishPage(self, of, candles: pdData, latest: bool, after, isHistory: bool, hasMore: bool,
                     grids: bool = False) -> dict:
-        mergedPd = of.calculate(candles, grids) if of._pd.empty() else of.calculate(grids=grids)
+        source = candles if of._pd.empty() else of._pd
+        self._applyFlow(source)
+        mergedPd = of.calculate(source, grids)
         frame = mergedPd.raw()
         if frame.empty:
             return self._emptyPage()

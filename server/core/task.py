@@ -1,26 +1,42 @@
-import abc
+import abc,time
 import asyncio
 import inspect
 import traceback
 from typing import Any
 from server.utils import warn,switch, evtConnect, evtFire, kEvt_GetTime, kEvt_Time, generateId, require,eTimeTs,timeFrame2Float,spawnTask,kQueueMinSec
+from types import MappingProxyType
 kStrategyFile = 'server.strategy.'
 
 class taskHandle(metaclass=abc.ABCMeta):
-    indicators = {}#共享指标
-    pause,resume = None,None
+    indicators = {}      # 共享指标实例
+    sharedStates = {}    # 不可变业务快照总线: {className: {key: (data, updatedAt)}}
+    pause, resume = None, None
 
     def __init__(self):
-        super().__init__()  # 让 realTrade/testTrade 等 mixin 的 __init__ 随之执行
-        self.tacticsTime = []# 触发时间
-    
+        super().__init__()
+        self.tacticsTime = []
+
     def regTime(self, *timeKeys):
         self.tacticsTime = list(timeKeys) if timeKeys else []
-    
-    def shardIndicators(self,className:str): #根据类名获取指定指标
-        return self.indicators.get(className) #todo,这个值改成只能读取不能修改
+
+    def shardIndicators(self, className: str) -> MappingProxyType:
+        return MappingProxyType(self.indicators.get(className, {}))
+
+    def publishState(self, key: str, data: object) -> None:
+        self.sharedStates.setdefault(self.name(), {})[key] = (data, time.time())
+
+    def readState(self, className: str, key: str, maxAgeSec: float = 0.0) -> object | None:
+        record = self.sharedStates.get(className, {}).get(key)
+        if record is None:
+            return None
+        data, ts = record
+        if maxAgeSec > 0 and (time.time() - ts) > maxAgeSec:
+            return None
+        return data
+
     def getTacticsTime(self):
         return self.tacticsTime
+
     def name(self):
         return self.__class__.__name__
 

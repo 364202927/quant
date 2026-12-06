@@ -106,3 +106,11 @@ def canOrder(clock, avail, session=None, blown=False):
     if blown or avail <= 0:
         return False
     return session is None or session[0] <= clock <= session[1]
+#按价格量级取固定档位: BTC 76k≈50, ETH 3k≈2, DOGE 0.2≈0.0001
+def priceStep(price: float) -> float:
+    target = max(abs(price) * 0.0005, 1e-8)
+    magnitude = 10 ** math.floor(math.log10(target))
+    for factor in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if target <= factor * magnitude:
+            return round(factor * magnitude, 10)
+    return round(10 * magnitude, 10)

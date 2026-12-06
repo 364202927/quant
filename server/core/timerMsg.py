@@ -133,6 +133,9 @@ class timerMgr:
         # 阶段二-快通道(<1m / oneShot): 不排队、不等待
         for item, _ in [d for d in due if not d[0].queued]:
             item.fire()
+            # 让本次spawn的回调先跑起来:否则同一批次里更短周期的事件会看到"上一个回调未完成"
+            # (任务刚create_task还没step)而被误跳过, 如15s与5s同点触发时5s必被丢
+            await asyncio.sleep(0)
             if isinstance(item, oneShot) and item.done:
                 self.__oneShots.pop((item.taskId, item.timeKey), None)
         # 阶段二-排队通道(>=1m): 大周期先触发,其异步回调全部完成后才触发下一个; 迟到超过一个周期的直接丢弃

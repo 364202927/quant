@@ -1,4 +1,4 @@
-import glob, os, json
+import glob, os, json, re
 from functools import reduce
 from typing import Any
 
@@ -24,6 +24,12 @@ def _mergeObBuckets(series: pd.Series) -> str:
             if v > merged.get(k, 0.0):
                 merged[k] = v
     return json.dumps(merged, separators=(',', ':')) if merged else np.nan
+
+
+def _fileName(name: str) -> str:
+    """行情文件名: 统一symbol去掉结算后缀(':USDT'等)和'/'后就是交易所symbol,
+    与历史落盘文件同名; 其余文件系统非法字符换成'_'"""
+    return re.sub(r'[\\*?"<>|]', '_', re.sub(r':[^_.]*', '', name).replace('/', ''))
 
 
 class pdData:
@@ -283,11 +289,11 @@ class pdData:
         for year, yearData in pf.groupby(pf[self._timeCol].dt.year):
             yearPath = os.path.join(path, str(year))
             os.makedirs(yearPath, exist_ok=True)
-            if not writeFile(yearData, os.path.join(yearPath, fileName)):
+            if not writeFile(yearData, os.path.join(yearPath, _fileName(fileName))):
                 err("保存失败:", year, fileName)
 
     def readFile(self, fileName: str, isFull: bool = False) -> bool:
-        cleanName = fileName[:-8] if fileName.endswith('.parquet') else fileName
+        cleanName = _fileName(fileName[:-8] if fileName.endswith('.parquet') else fileName)
         pattern = os.path.join(glob.escape(g_config.fils('marketsPath')), '[0-9][0-9][0-9][0-9]',
                                glob.escape(cleanName) + '.parquet')
         filePaths = sorted(glob.glob(pattern), reverse=True)
@@ -322,7 +328,7 @@ class pdData:
             return parsed - pd.Timedelta(hours=utc_now()) if isinstance(value, str) else parsed
 
         startTime, endTime = _rangeTime(start), _rangeTime(end)
-        cleanName = fileName[:-8] if fileName.endswith('.parquet') else fileName
+        cleanName = _fileName(fileName[:-8] if fileName.endswith('.parquet') else fileName)
         pattern = os.path.join(glob.escape(g_config.fils('marketsPath')), '[0-9][0-9][0-9][0-9]',
                                glob.escape(cleanName) + '.parquet')
         filePaths = [(int(os.path.basename(os.path.dirname(path))), path) for path in glob.glob(pattern)]

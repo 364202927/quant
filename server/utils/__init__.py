@@ -1,20 +1,21 @@
-# 时间单位转换
+# 时间单位转换(秒)
 eTimeTs = {
     's': 1,
     'm': 60,
     'h': 3600,
     'd': 86400,
+    'D': 86400,
 }
 
-# pd采样
+# pd采样(pandas 3 偏移符: 大写H/M已移除, 月用ME)
 eSampleTs = {
     "15m": "15min",
     "30m": "30min",
     "1h": "h",
-    "4h": "4H",
+    "4h": "4h",
     "1D": "D",
     "1W": "W",
-    "1M": "M",
+    "1M": "ME",
 }
 
 # 事件
@@ -28,7 +29,7 @@ kEvt_Engine = 'evtEngine'       #调用task的方法
 kLog,kError,kInfo,kWarn = 'log','err','info','warn'
 
 # 交易所功能是否开启 todo:这里要换个位置
-kOpenMarket = False
+kOpenMarket = True
 
 # 导出常用工具函数和类
 from server.utils.recordBuffer import recordBuffer

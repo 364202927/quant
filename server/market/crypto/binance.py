@@ -8,19 +8,8 @@ kMaxLimit = 1000    # 现货最大 K 线
 kfMaxLimit = 1500   # 合约最大 K 线
 kOiMaxLimit = 500   # OI历史单次最大条数
 kOiMaxDaysMs = 29 * 86400 * 1000  # 币安OI历史仅保留30天,取29天安全边界
-
-
-class BinancePAPI(ccxtpro.binance):
-    def handle_balance(self, client, message):
-        self.balance.setdefault("papi", {})
-        self.balance[""] = self.balance["papi"]
-        super().handle_balance(client, message)
-        self.balance["papi"] = self.balance.get("", self.balance["papi"])
-        if client:
-            snapshot = self.balance["papi"]
-            for key in list(client.futures.keys()):
-                if "balance" in key.lower():
-                    client.resolve(snapshot, key)
+# 项目周期写法 -> 币安interval: 币安只认小写 d
+kIntervalMap = {'1D': '1d'}
 
 
 class binance(baseExchange):
@@ -61,7 +50,10 @@ class binance(baseExchange):
         })
         self._ccxt.load_time_difference()
         self._ccxtSpot = _wsCreate(ccxtpro.binance, defaultType='spot')
-        self._ccxtUm = _wsCreate(BinancePAPI, defaultType='papi', portfolioMargin=True)
+        # defaultType 不能写 'papi': ccxt 会把 papi 的 listenKey 缓存进 options['papi'],
+        # 而 watchBalance/watchOrders 又把 'papi' 当布尔选项读, 两者冲突会抛 BadRequest;
+        # 统一账户由 portfolioMargin=True 走 papi 私有流, 账户桶沿用 ccxt 原生的 'linear'
+        self._ccxtUm = _wsCreate(ccxtpro.binance, defaultType='swap', portfolioMargin=True)
         self._klineSpot = _wsCreate(ccxtpro.binance, defaultType='spot')
         self._klineUm = _wsCreate(ccxtpro.binance, defaultType='future')
 
@@ -202,7 +194,7 @@ class binance(baseExchange):
         sid = symbolInfo['id']
         isSpot = category == kSpot
         self._maxLimit = kMaxLimit if isSpot else kfMaxLimit
-        params = {'symbol': sid, 'interval': timeframe, 'limit': limit or self._maxLimit}
+        params = {'symbol': sid, 'interval': kIntervalMap.get(timeframe, timeframe), 'limit': limit or self._maxLimit}
         if beginTime is not None:
             params['startTime'] = beginTime
         if endTime is not None:

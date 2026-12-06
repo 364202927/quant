@@ -32,9 +32,16 @@ class testTrade(baseTrade):
         self._fTimes = sorted(self._funding)
         self.reset()
 
+    # 实盘模拟载体: 无历史K线索引(资金费不结算), 只按 feed 的最新价即时撮合
+    def initPaper(self, principal=1000.0):
+        self._principal = float(principal)
+        self._index, self._funding, self._fTimes = None, {}, []
+        self.reset()
+
     def reset(self):
         self._trajectories: list[dict] = []       # 全交易轨迹(兼容 backTest 格式)
         self._records: list[dict] = []            # 交易记录(对齐 realTrade 字段)
+        self._stops: dict[str, float] = {}        # dir -> 本地止损价(模拟 STOP_MARKET 挂单)
         self._positions: dict[int, dict] = {}     # side -> 持仓(同向只有一条未平轨迹)
         self._openTraj: dict[str, int] = {}       # dir -> 未平轨迹下标
         self._cash = getattr(self, "_principal", 0.0) * kMarginRatio
@@ -64,6 +71,8 @@ class testTrade(baseTrade):
 
     # ── 资金费: 把已过结算点的费用补到持仓上(同 backTest: 开仓时刻早于结算时刻才收) ──
     def _settleFunding(self, idx):
+        if self._index is None:                 # 实盘模拟无K线索引, 不结算资金费
+            return
         ts = self._index[idx]
         while self._fPos < len(self._fTimes) and self._fTimes[self._fPos] <= ts:
             settleTs = self._fTimes[self._fPos]
@@ -114,7 +123,7 @@ class testTrade(baseTrade):
 
     # ── 平仓: 滑点取不利方向;开仓手续费已在建仓时扣除,这里只结平仓手续费
     # lv 缺省沿用持仓杠杆, 仅用于轨迹/记录的 leverage 字段(平仓杠杆不参与盈亏) ──
-    def _exit(self, pos, price, idx, qty, lv=None):
+    def _exit(self, pos, price, idx, qty, lv=None, kind='close'):
         if qty <= EPS:
             return
         side, frac = pos["side"], min(qty / pos["qty"], 1.0)
@@ -132,7 +141,7 @@ class testTrade(baseTrade):
         self._orderId += 1
         self._appendTraj(side, pos["symbol"], {"behavior": kSell if side == 1 else kBuy, "pos": idx, "lv": lv, "position%": 100 if full else round(frac * 100, 6), "price": px, "profit": gross - feeOpen - feeClose})
         # fee(BNB) 只记本笔成交手续费,profit 为含开仓手续费分摊的本笔已实现盈亏
-        self._records.append({"time": idx, "symbol": pos["symbol"], "orderId": self._orderId, "positionSide": _DIR[side], "type": self._type, "total": margin, "amount": qty, "average": px, "leverage": lv, "fee(BNB)": feeClose, "profit": gross - feeOpen - feeClose, "kind": "close"})
+        self._records.append({"time": idx, "symbol": pos["symbol"], "orderId": self._orderId, "positionSide": _DIR[side], "type": self._type, "total": margin, "amount": qty, "average": px, "leverage": lv, "fee(BNB)": feeClose, "profit": gross - feeOpen - feeClose, "kind": kind})
         if not full:
             return
         self._positions.pop(side, None)
@@ -157,11 +166,51 @@ class testTrade(baseTrade):
         notional = self._notional(totelPrice, self.getAvail(self._px))
         self._open(side, symbol, self._px, self._idx, notional / lv, lv)
 
-    def openLong(self, symbol, totelPrice, orderBook=0, price=None, lv=0, inForce='GTC', exName=None):
+    def openLong(self, symbol, totelPrice, orderBook=0, price=None, lv=0, inForce='GTC', exName=None,
+                 stopPrice: str | float = '20%'):
         self._openOrder(1, symbol, totelPrice, lv)
+        self._setStop(kLong, stopPrice)
 
-    def openShort(self, symbol, totelPrice, orderBook=0, price=None, lv=0, inForce='GTC', exName=None):
+    def openShort(self, symbol, totelPrice, orderBook=0, price=None, lv=0, inForce='GTC', exName=None,
+                  stopPrice: str | float = '20%'):
         self._openOrder(-1, symbol, totelPrice, lv)
+        self._setStop(kShort, stopPrice)
+
+    # ── 止损单: 与 realTrade 同签名, 只本地记账, 由 checkStops 逐tick撮合 ──
+    def amendStop(self, symbol, dir, stopPrice, exName=None):
+        self._setStop(dir, stopPrice)
+
+    def _setStop(self, dir: str, stopPrice) -> None:
+        '记录止损价(唯一转换点); 百分比字符串视为脏数据忽略, 无持仓时不记'
+        if _SIDE.get(dir) not in self._positions:
+            return
+        try:
+            value = float(stopPrice)
+        except (TypeError, ValueError):
+            return
+        if value <= 0:
+            return
+        self._stops[dir] = value
+        self._records.append({"time": self._idx, "symbol": self._positions[_SIDE[dir]]["symbol"], "orderId": "", "positionSide": dir, "type": self._type, "total": 0, "amount": 0, "average": value, "leverage": 0, "fee(BNB)": 0, "profit": 0, "kind": "amend_stop"})
+
+    def checkStops(self, price: float) -> list[str]:
+        '模拟交易所 STOP_MARKET: 价格触及即按市价全平, 返回被平掉的持仓方向'
+        closed = []
+        for dir in list(self._stops):
+            pos = self._positions.get(_SIDE[dir])
+            if pos is None:
+                self._stops.pop(dir, None)
+                continue
+            stop = self._stops[dir]
+            if (price <= stop) if dir == kLong else (price >= stop):
+                self._exit(pos, price, self._idx, pos["qty"], kind='stop')
+                self._stops.pop(dir, None)
+                closed.append(dir)
+                self.checkLiquidation(price, self._idx)
+        return closed
+
+    def getStops(self) -> dict:
+        return dict(self._stops)
 
     # totelPrice: 'bet:N'=平当前持仓的 N%; 数字=按金额折算数量并封顶
     def closePos(self, symbol, dir, totelPrice='bet:100', orderBook=0, price=None, lv=0, inForce='GTC', exName=None):
@@ -179,6 +228,8 @@ class testTrade(baseTrade):
         else:
             qty = min(pos["qty"], float(totelPrice) / px)
         self._exit(pos, px, idx, qty, lv or None)
+        if _SIDE.get(dir) not in self._positions:  # 全平后撤掉本地止损单
+            self._stops.pop(dir, None)
         self.checkLiquidation(px, idx)
 
     # ── 现货: 按金额买入、按比例卖出,lv 固定 1 ──
