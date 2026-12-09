@@ -9,12 +9,20 @@ from server.strategy.base.testTrade import testTrade
 from server.strategy.mantis.confidence import Flow, calcScore, flowOk, kMinScore, macroAlign, makeFlow
 from server.strategy.mantis.models import HoldingPos, Playbook, TpTarget, Trigger, kPlanIds
 from server.utils import evtReturn, kEvt_Market, log, spot, swapU, warn
+from server.utils.science import kRoundTripRate
 
 if TYPE_CHECKING:  # 类型标注: POI 区间来自 trend.poi, 快照来自 poiSentinel
     from server.indicators.trend.poi import PoiZone
     from server.strategy.monitor.poiSentinel import PoiSnapshot
 
 kRiskMult = {1: 1.2, 0: 1.0, -1: 0.5}   # 宏观一致度 => 风险倍数
+kCooldownSec = 45 * 60                   # 反包全平后同区间冷却时长
+
+
+def _sameZone(low: float, high: float, poi: PoiZone) -> bool:
+    '两个区间重叠超过较窄者一半 => 判为同一个位(边界随ATR微调不算换了位)'
+    overlap = min(high, poi.high) - max(low, poi.low)
+    return overlap > 0.5 * min(high - low, poi.width)
 
 
 class main(contractCTA, testTrade):
@@ -67,9 +75,9 @@ class main(contractCTA, testTrade):
         self.lowConfSince = 0.0
         self.holding: HoldingPos | None = None
 
-        self.exhaustedPois: set[str] = set()   # 本轮钝化, 下次编译清空
-        self.droppedPois: set[str] = set()     # 被突破/已消费/低分失效, 新快照到达时清空
-        self.zoneCooldown: dict[str, float] = {}
+        self.exhaustedPois: set[str] = set()                        # 本轮钝化, 下次编译清空
+        self.droppedPois: list[tuple[float, float, float]] = []     # (low, high, 丢弃时刻) 被消费/突破/低分失效
+        self.zoneCooldown: list[tuple[float, float, float]] = []    # (low, high, 解禁时刻) 反包全平后的同区间冷却
         self.cascadeSide = ''
         self.cascadeUntil = 0.0
 
@@ -119,15 +127,26 @@ class main(contractCTA, testTrade):
             return
         if snap.updatedAt != self.compiledAt:
             self.compiledAt = snap.updatedAt
-            self.droppedPois.clear()    # 等 poiSentinel 到时间更新后, 本地丢弃的位重新由快照说了算
+            # 新快照只覆盖它发布之前记下的丢弃; 快照已到但还没重编期间刚消费的位必须保留,
+            # 否则同一区间会在本次编译里复活并在 READY/IDLE 间反复武装(实测发生)
+            self.droppedPois = [d for d in self.droppedPois if d[2] > snap.updatedAt]
         self.exhaustedPois.clear()
-        pois = tuple(p for p in snap.activePois if p.key not in self.droppedPois)
+        pois = tuple(p for p in snap.activePois if not self._isDropped(p))
         self.playbooks = self._buildPlaybooks(snap, pois, flow, price)
         log(f"[mantis 编译] 剧本={[(p.planId, round(p.poi.mid, 1)) for p in self.playbooks]} "
             f"macro={snap.macroState} atr1h={self.atr1h:.2f} price={price:.2f}")
 
-    def _buildPlaybooks(self, snap: PoiSnapshot, pois: tuple[PoiZone, ...],
-                        flow: Flow, price: float) -> list[Playbook]:
+    def _isDropped(self, poi: PoiZone) -> bool:
+        '该价格区间是否已被消费/突破/低分丢弃'
+        return any(_sameZone(low, high, poi) for low, high, _ in self.droppedPois)
+
+    def _inCooldown(self, poi: PoiZone) -> bool:
+        '该价格区间是否还在冷却期(顺带清理过期项)'
+        now = time.time()
+        self.zoneCooldown = [c for c in self.zoneCooldown if c[2] > now]
+        return any(_sameZone(low, high, poi) for low, high, _ in self.zoneCooldown)
+
+    def _buildPlaybooks(self, snap: PoiSnapshot, pois: tuple[PoiZone, ...],flow: Flow, price: float) -> list[Playbook]:
         '选价 => 为 S1/R1 各生成 反转/突破 两个剧本 => 过宏观与资金流闸门 => 消解双向模糊'
         if not pois or price <= 0:
             return []
@@ -159,8 +178,7 @@ class main(contractCTA, testTrade):
             log(f"[mantis] 双向成立且量价背离, 撤销 {[p.planId for p in plays if p not in kept]}")
         return kept
 
-    def _targets(self, side: str, base: PoiZone, pois: tuple[PoiZone, ...],
-                 snap: PoiSnapshot, price: float) -> tuple[TpTarget, TpTarget]:
+    def _targets(self, side: str, base: PoiZone, pois: tuple[PoiZone, ...],snap: PoiSnapshot, price: float) -> tuple[TpTarget, TpTarget]:
         '止盈候选: 现价与 POI 之外的前方位(结构 POI 边界 ∪ Fib 双向扩展 ∪ VP 三线), 不足按 ATR4H 外推'
         isLong = side == kLong
         refHigh, refLow = max(base.high, price), min(base.low, price)   # 目标必须在现价之外且 POI 之外
@@ -326,10 +344,10 @@ class main(contractCTA, testTrade):
         rMult = pos.rMult(price)
         elapsed = time.time() - pos.openedAt
 
-        # 1) 首次达 1.5R 推保本(+双边手续费缓冲)
+        # 1) 首次达 1.5R 推保本(+双边手续费与滑点缓冲)
         if not pos.movedBreakeven and rMult >= 1.5:
             pos.movedBreakeven = True
-            pad = pos.entryPrice * 0.0012
+            pad = pos.entryPrice * kRoundTripRate
             self._moveStop(pos, pos.entryPrice + pad if pos.plan.side == kLong else pos.entryPrice - pad)
             log(f"[mantis 保本] {pos.plan.planId} R={rMult:.2f} stop={pos.stopPrice:.2f}")
 
@@ -338,7 +356,7 @@ class main(contractCTA, testTrade):
             self._feedPaper(price)
             self.closePos(self.perpSym, pos.plan.side, 'bet:100', orderBook=-1, lv=self.leverage)
             log(f"[mantis 死水平仓] {pos.plan.planId} 持仓={elapsed / 3600:.1f}h R={rMult:.2f}")
-            self._finishPos(rMult < 0)
+            self._finishPos(pos, price)
             return
 
         # 3) 连续 2 根 1H 前提失效减仓 50%(每根 1H 只判一次)
@@ -365,7 +383,7 @@ class main(contractCTA, testTrade):
                 return
             rMult = pos.rMult(price)
             log(f"[mantis STOP] {pos.plan.planId} price={price:.2f} stop={pos.stopPrice:.2f} R={rMult:.2f}")
-            self._finishPos(rMult < 0)
+            self._finishPos(pos, price)
             return
         if self.isSleeping():
             return
@@ -381,7 +399,7 @@ class main(contractCTA, testTrade):
         now = time.time()
         for plan in self.playbooks:
             poi, key = plan.poi, plan.poi.key
-            if key in self.exhaustedPois or key in self.droppedPois or now < self.zoneCooldown.get(key, 0.0):
+            if key in self.exhaustedPois or self._isDropped(poi) or self._inCooldown(poi):
                 continue
             if not (poi.low - band) <= price <= (poi.high + band):
                 continue
@@ -442,7 +460,7 @@ class main(contractCTA, testTrade):
         if (price >= pos.tp2Px) if isLong else (price <= pos.tp2Px):
             self.closePos(self.perpSym, side, 'bet:100', orderBook=-1, lv=self.leverage)
             log(f"[mantis TP2全平] {pos.plan.planId} price={price:.2f} tp2={pos.tp2Px:.2f} R={rMult:.2f}")
-            self._finishPos(rMult < 0)
+            self._finishPos(pos, price)
             return
 
         # 4) 触及 TP1 分支: 未到过 TP1 且无峰值记录则继续持有
@@ -463,7 +481,7 @@ class main(contractCTA, testTrade):
         if pullback > 0.6 * self.atr5m and not hitTp1:
             self.closePos(self.perpSym, side, 'bet:100', orderBook=-1, lv=self.leverage)
             log(f"[mantis 反包全平] {pos.plan.planId} 回吐={pullback:.2f} R={rMult:.2f}")
-            self._finishPos(rMult < 0, cooldownKey=pos.plan.poi.key)
+            self._finishPos(pos, price, cooldown=True)
             return
         # 遇阻回撤超 0.3*ATR_5m -> 平 50% 留底仓博弈 TP2
         if not pos.tp1Handled and pullback > 0.3 * self.atr5m:
@@ -478,16 +496,21 @@ class main(contractCTA, testTrade):
         self.amendStop(self.perpSym, pos.plan.side, pos.stopPrice)
 
     def _retirePoi(self, poi: PoiZone, reason: str) -> None:
-        '本地丢弃该 POI(新快照到达前不再武装, 编译时也过滤); poiSentinel 无名单, 到时间由它自己刷新'
+        '本地丢弃该位(按价格区间记, 新快照发布前不再武装): 消费/突破/低分失效都走这里'
         self.exhaustedPois.add(poi.key)
-        self.droppedPois.add(poi.key)
+        self.droppedPois.append((poi.low, poi.high, time.time()))
         log(f"[mantis DROP] poi={poi.side}[{','.join(poi.cycles)}] 区间=[{poi.low:.6g},{poi.high:.6g}] 原因={reason}")
 
-    def _finishPos(self, isLoss: bool, cooldownKey: str = '') -> None:
-        '平仓收尾: 可选同区间冷却 + 连亏结算 + 回到巡航(回到 IDLE 时补编待编译的剧本)'
-        if cooldownKey:
-            self.zoneCooldown[cooldownKey] = time.time() + 45 * 60
-        self.onTradeClosed(isLoss)
+    def _isNetLoss(self, pos: HoldingPos, price: float) -> bool:
+        '按双边成本(手续费+滑点)折算后的净额方向: 结构上赚但不够成本也算亏'
+        cost = pos.entryPrice * kRoundTripRate
+        return price > pos.entryPrice - cost if pos.plan.side == kShort else price < pos.entryPrice + cost
+
+    def _finishPos(self, pos: HoldingPos, price: float, cooldown: bool = False) -> None:
+        '平仓收尾: 按净额判胜负 + 可选同区间冷却 + 回到巡航(回到 IDLE 时补编待编译的剧本)'
+        if cooldown:
+            self.zoneCooldown.append((pos.plan.poi.low, pos.plan.poi.high, time.time() + kCooldownSec))
+        self.onTradeClosed(self._isNetLoss(pos, price))
         self.holding = None
         self._toIdle()
 

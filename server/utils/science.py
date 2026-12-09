@@ -68,6 +68,8 @@ def division(a:float, b:float, step = 0, precision:str = '0.001'):
 # ======== 交易成本与账户口径: backTest(指标回测) 与 testTrade(模拟交易) 共用一份 ========
 kFeeRate = 0.0005               # 单边吃单手续费率
 kSlip = (0.0001, 0.0005, 42)    # 默认滑点区间 [最小, 最大, 随机种子]
+# 一次开平所需的最小有利幅度: 双边手续费 + 双边最坏滑点. 保本价与"净额盈亏方向"的唯一口径
+kRoundTripRate = 2 * kFeeRate + 2 * kSlip[1]
 kFundingFreq = '8h'             # 资金费结算周期(UTC 00/08/16)
 kMarginRatio = 0.95             # 起始权益占本金比例,剩余 5% 作为缓冲
 kLiqRatio = 0.1                 # 净值跌破 初始权益×该比例 → 强平(爆仓)

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from server.strategy.base.baseCTA import *
 from server.market import eMarketId, kMaxMarginUse, kMaxStopPct, kMinStopPct, kPm
 from server.utils import evtReturn, kEvt_Market
+from server.utils.science import kMarginRatio
 
 # 风险风格表: 整组参数, 子类改 RISK_STYLE 或 setRiskStyle 切换, 下单时可临时指定
 kRiskStyles = {
@@ -124,6 +125,9 @@ class contractCTA(baseCTA):
             return self._block(f'RR={rr:.2f}<{params["minRR"]}')
         riskPct = params['riskPct'] * plan.riskMult * (0.5 if self.halfRiskNext else 1.0)
         notional = equity * riskPct / riskUnit * plan.entry
+        # 保证金占用上限: 窄止损会把名义放大到撮合层必须静默缩量的程度, 这里先按净值夹紧,
+        # 使日志里的名义/风险与实际成交一致(只在止损距离 < riskPct/(kMarginRatio*杠杆) 时生效)
+        notional = min(notional, equity * kMarginRatio * params['leverage'])
         if not math.isfinite(notional) or notional <= 0:
             return self._block(f'仓位非有限数 notional={notional}')
         return {'notional': notional, 'riskUnit': riskUnit, 'rr': rr, 'riskPct': riskPct}

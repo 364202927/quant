@@ -17,6 +17,9 @@ from server.utils import (
 
 kWsKlineTimeframe = '1m'
 kLatestPriceMaxAgeSec = 5.0
+kWsKlineTimeout = 90.0      # 1m K线推送远快于此, 超时视为连接僵死(兜住永不返回的 await)
+kLiqWatchTimeout = 600.0    # 强平流按事件推送, 静默属正常, 这里只兜底"永不返回"的僵死
+kPriceStaleWarnSec = 120.0  # 1m WS 超过该秒数无新价 => _latestPrice 失效, 策略会静默空转
 
 kFileType = '.parquet'
 kOfSuffix = '_of'
@@ -107,6 +110,8 @@ class storageSubscribe:
         self._heatTask: asyncio.Task | None = None
         self._refreshTasks: dict[tuple[str, str], asyncio.Task] = {}
         self._saveTask: asyncio.Task | None = None
+        self._wsFailSince: dict[str, float] = {}   # WS通道 -> 首次异常时刻(恢复日志据此算中断时长)
+        self._priceStale: set[str] = set()         # 已告警"无新价"的通道, 避免每分钟刷屏
         evtConnect(kEvt_Market, self)
         evtConnect(kEvt_GetTime, self)
         evtFire(kEvt_Time, 'subscribe', [kKlineTimeframe, kSaveTimeframe, kHeatTimeframe])
@@ -155,9 +160,41 @@ class storageSubscribe:
             self._startTask(self._updateAll(), '5分钟数据更新')
         elif id == kSaveTimeframe:
             self._scheduleSave()
-        elif id == kHeatTimeframe and (self._heatTask is None or self._heatTask.done()):
-            self._heatTask = self._startTask(self._updateHeatAll(), '1分钟热力更新')
+        elif id == kHeatTimeframe:
+            self._checkPriceLiveness()
+            if self._heatTask is None or self._heatTask.done():
+                self._heatTask = self._startTask(self._updateHeatAll(), '1分钟热力更新')
         return None
+
+    def _markWsFail(self, name: str) -> None:
+        '记录通道首次失败时刻, 只记第一次, 恢复日志据此算中断时长'
+        self._wsFailSince.setdefault(name, time.time())
+
+    def _markWsOk(self, name: str, detail: str = '') -> None:
+        '通道恢复: 只有中断过才打恢复日志, 正常运行保持静默'
+        since = self._wsFailSince.pop(name, None)
+        if since is None:
+            return
+        log(f"[subscribe] {name}已恢复, 中断 {(time.time() - since) / 60:.1f}min{detail}")
+
+    def _checkPriceLiveness(self) -> None:
+        '1m WS 断流时 _latestPrice 返回 None, 策略随之静默空转, 这里补一条可观测告警'
+        nowTs = time.time()
+        for (canonical, _), symbols in list(self._watchSymbols.items()):
+            for symbol in symbols:
+                slot = self._latestPriceSlot.get((canonical, symbol))
+                if slot is None:
+                    continue    # 从未推送的情况由 _watchLoop 的超时告警覆盖
+                name = f"K线WS {canonical}/{symbol}"
+                age = nowTs - slot[1]
+                if age > kPriceStaleWarnSec:
+                    if name not in self._priceStale:
+                        self._priceStale.add(name)
+                        warn(f"[subscribe] {name} 已 {age:.0f}s 无新价, 最新价失效(策略拿不到价格)")
+                    continue
+                if name in self._priceStale:
+                    self._priceStale.discard(name)
+                    log(f"[subscribe] {name} 价格已恢复: {slot[0]:.6g}")
 
     def _startTask(self, coroutine: Coroutine[Any, Any, Any], label: str) -> asyncio.Task:
         return spawnTask(coroutine, name=f"subscribe:{label}")
@@ -227,11 +264,14 @@ class storageSubscribe:
                 f"强平WS监听 {canonical}")
     #订阅1m的币价更新
     async def _watchLoop(self, canonical: str, exchange: baseExchange, category: str, symbols: list[str]) -> None:
+        name = f"K线WS {canonical}/{category}"
         delay = 5.0
         while True:
             try:
-                updates = await exchange.watchKlines(category, symbols, kWsKlineTimeframe)
+                updates = await asyncio.wait_for(
+                    exchange.watchKlines(category, symbols, kWsKlineTimeframe), timeout=kWsKlineTimeout)
                 delay = 5.0
+                self._markWsOk(name, f", 本批 {len(updates)} 个交易对")
                 nowTs = time.time()
                 for symbol, candle in updates.items():
                     self._latestPriceSlot[(canonical, symbol)] = (float(candle[4]), nowTs)
@@ -239,25 +279,43 @@ class storageSubscribe:
                     await asyncio.sleep(0.1)
             except asyncio.CancelledError:
                 raise
+            except asyncio.TimeoutError:
+                self._markWsFail(name)
+                warn(f"[subscribe] {name} {kWsKlineTimeout:.0f}s 无推送, 重建订阅")
+                await asyncio.sleep(delay)
+                delay = min(delay * 1.5, 60.0)
             except ccxt.BaseError as exception:
+                self._markWsFail(name)
                 warn(f"[subscribe] K线WS网络异常 {canonical}/{category}: {exception}, {delay:.0f}s后重试")
                 await asyncio.sleep(delay)
                 delay = min(delay * 1.5, 60.0)
 
     async def _watchLiqLoop(self, canonical: str, exchange: baseExchange, symbols: list[str]) -> None:
+        name = f"强平WS {canonical}"
         delay = 5.0
         while True:
             try:
-                liqs = await exchange.watchLiquidations(symbols)
+                liqs = await asyncio.wait_for(
+                    exchange.watchLiquidations(symbols), timeout=kLiqWatchTimeout)
                 delay = 5.0
+                self._markWsOk(name, f", 本批 {len(liqs)} 笔")
                 for item in liqs:
                     slot = self._buffer.get(canonical, {}).get(item['symbol'])
                     if slot is not None:
                         slot['liqBuffer']['long'] += item['liq_long']
                         slot['liqBuffer']['short'] += item['liq_short']
+                if not liqs:
+                    # 交易所未实现强平流时基类立即返回[], 不睡就会把事件循环空转成100%CPU
+                    await asyncio.sleep(1.0)
             except asyncio.CancelledError:
                 raise
+            except asyncio.TimeoutError:
+                # 强平流静默不等于故障, 因此不打恢复日志, 只说明这次等待被重建
+                warn(f"[subscribe] {name} {kLiqWatchTimeout / 60:.0f}min 无强平推送, 重建订阅")
+                await asyncio.sleep(delay)
+                delay = min(delay * 1.5, 60.0)
             except ccxt.BaseError as exception:
+                self._markWsFail(name)
                 warn(f"[subscribe] 强平WS网络异常 {canonical}: {exception}, {delay:.0f}s后重试")
                 await asyncio.sleep(delay)
                 delay = min(delay * 1.5, 60.0)

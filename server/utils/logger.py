@@ -22,8 +22,10 @@ def _logBase(tag: str, *args) -> None:
     with _logLock:
         # print("~~~~log~~~~~~",g_config.external('console')['enable'])
         g_config.get(kLogBufType).push(msg=fullMessage, tags=tag)
-        if g_config.external('console')['enable'] == False:
-            print(fullMessage, flush=True)
+        toConsole = g_config.external('console')['enable'] == False
+    # print 必须在锁外: 终端被选中/管道阻塞时 print 会一直阻塞, 持锁阻塞会把所有写日志的线程一起拖死
+    if toConsole:
+        print(fullMessage, flush=True)
 
 def log(*msgs) -> None:
     _logBase(kLog, *msgs)

@@ -1,4 +1,4 @@
-import asyncio, ccxt, traceback
+import asyncio, ccxt, time, traceback
 import pandas as pd
 import ccxt.pro as ccxtpro
 from concurrent.futures import ThreadPoolExecutor
@@ -413,21 +413,28 @@ class baseExchange:
 
     async def _ws_loop(self, label: str, market_type: str, callback):
         delays = _backoff()
+        failedAt = 0.0
         while True:
             try:
                 await callback()
+                if failedAt:
+                    log(f"[{market_type}] {label} WS已恢复, 中断 {(time.time() - failedAt) / 60:.1f}min")
+                    failedAt = 0.0
                 delays = _backoff()
             except asyncio.CancelledError:
                 raise
             except ccxt.AuthenticationError as e:
+                failedAt = failedAt or time.time()
                 delay = next(delays)
                 err(f"[{market_type}] {label}认证失败: {e} — {delay:.0f}s 后重试")
                 await asyncio.sleep(delay)
             except ccxt.NetworkError as e:
+                failedAt = failedAt or time.time()
                 delay = next(delays)
                 err(f"[{market_type}] {label}网络异常: [{type(e).__name__}] {e} — {delay:.0f}s 后重试")
                 await asyncio.sleep(delay)
             except Exception as e:
+                failedAt = failedAt or time.time()
                 delay = next(delays)
                 err(f"[{market_type}] {label}严重错误: {e}")
                 traceback.print_exc()
