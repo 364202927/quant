@@ -356,5 +356,6 @@ class pdData:
         self.format(frames, style='concat')
         return True
 
-    def getIndicators(self, *indicators: "baseIndicators") -> pd.DataFrame:
+    def getIndicators(self, *indicators: "baseIndicators") -> "pdData":
+        '依次串接指标 calculateTa, 返回 pdData(取 DataFrame 用 baseIndicators.toFrame)'
         return reduce(lambda pf, indicator: indicator.calculateTa(pf), indicators, self._pf.copy())

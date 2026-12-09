@@ -1,4 +1,5 @@
 import asyncio
+import traceback
 from server.core.task import task
 from server.core.timerMsg import timerMgr
 from server.utils import require, path2File, log, evtConnect,switchFn, g_config, kEvt_Engine
@@ -113,7 +114,7 @@ class engine:
             except asyncio.CancelledError:
                 raise
             except Exception as exception:
-                log(f"策略初始化失败 {strategyName}: {exception}")
+                log(f"策略初始化失败 {strategyName}: {exception}\n{traceback.format_exc()}")
 
         await asyncio.gather(*(_bind(strategyName) for strategyName in tabStrategy))
 

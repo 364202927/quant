@@ -1,22 +1,16 @@
-from __future__ import annotations
 from dataclasses import dataclass
 import time
-import pandas as pd
+from server.indicators.baseIndicators import lastValue, toFrame
+from server.indicators.trend.poi import PoiZone
 from server.market import eMarketId
 from server.strategy.base.contractCTA import contractCTA
 from server.utils import evtReturn, kEvt_Market, log, spot, swapU
 
-
-@dataclass(frozen=True)
-class PoiZone:
-    poiId: str
-    low: float
-    high: float
-    mid: float
-    weight: int
-    kind: str  # DEFENSE_WALL / LIQUIDITY_MAGNET
-    sources: tuple[tuple[str, str, float], ...]  # ((tf, srcType, center), ...)
-    crowdedSide: str = ''  # LONG / SHORT / ''
+# 更新组: 触发周期 -> 本次要重新提取的 K线周期(1d 一次性带上月/周, 4h/1h 只管自己)
+kGroups = {'1d': ('1M', '1W', '1D'), '4h': ('4h',), '1h': ('1h',)}
+kTfs = tuple(tf for group in kGroups.values() for tf in group)
+kFetch = {'1M': 750, '1W': 450, '1D': 365, '4h': 0, '1h': 0}   # >0: getHistory(days); 0: getOrderFlow
+kMinBars = {'1M': 12, '1W': 30, '1D': 30, '4h': 20, '1h': 20}
 
 
 @dataclass(frozen=True)
@@ -35,288 +29,112 @@ class PoiSnapshot:
     updatedAt: float
 
 
-def _classifyMacro(last, vah: float, val: float, slope: float) -> str:
-    '宏观态: 创365日新高=价格发现; 站上VAH且现货CVD上行=多头; 跌破VAL且下行=空头; 其余震荡'
-    if bool(last['is_price_discovery']):
-        return 'PRICE_DISCOVERY'
-    close = float(last['close'])
-    if close > vah and slope > 0:
-        return 'BULLISH'
-    if close < val and slope < 0:
-        return 'BEARISH'
-    return 'RANGE'
-
-
 class poiSentinel(contractCTA):
-    """币 长中周期 POI 引擎: 1M(5)+1W(4)+1D(3) 骨架 + 可配置 4H(2)/1H(1) 合并去重
+    """币 长中周期 POI: 每个周期只更新自己的区间缓存, 发布时统一合并
 
-    POI 只由结构位(摆动点/巨量K/等高低)构成; VP 与 Fib 属于可插入层,
-    只用于宏观判定与持仓后止盈, 不参与空仓选位。
+    1d 更新 1M/1W/1D 区间 + 宏观/VP/Fib; 4h、1h 只更新各自周期。
+    load 依次调用 update_1d → update_4h → update_1h(与定时器大→小的触发顺序一致)。
+    失效位由 poi 指标按"收盘穿出"无状态剔除(突破后不保留), 这里没有名单。
     """
 
     EX_NAME = 'binance'
     BASE_COIN = 'BTC/USDT'
-    MERGE_TIMEFRAMES = ('1h', '4h')
-    # 权重=周期可信度, 合并后累加; 总权重 >= MIN_WEIGHT 才可交易
-    WEIGHTS = {'1M': 5, '1W': 4, '1D': 3, '4h': 2, '1h': 1}
-    # 各周期 POI 半宽 = 自身周期 ATR × 系数(周期越长给越宽)
-    HALF_ATR = {'1M': 0.20, '1W': 0.25, '1D': 0.30, '4h': 0.20, '1h': 0.25}
-    MIN_WEIGHT = 3
-    TOL_1D, TOL_4H = 0.30, 0.40
-    BAN_TOL = 0.20        # 禁用区间的匹配容差(ATR 倍数)
-    BAN_HOLD = 30 * 60    # 最短禁用时长: 价格仍在区间内时不立刻恢复(开仓瞬间必然如此)
+    MIN_WEIGHT = 3    # 合并后权重 >= 该值才发布(1D 单独即可, 4h+1h 也可)
 
     async def load(self) -> None:
         self.perpSym = swapU(self.BASE_COIN)
         self.spotSym = spot(self.BASE_COIN)
-        # 1D 重建骨架(宏观态+主 POI), 1H/4H 只增量刷新短周期 POI
-        self.regTime('1d', *self.MERGE_TIMEFRAMES)
+        self.regTime(*kGroups)
         self.regIndicators({
             'kLine': 'other.kLine',
             'atr': 'oscillators.atr',
             'ms': 'trend.supportResistance',
+            'poi': 'trend.poi',
             'vpvr': 'volume.vpvr',
             'cvd': 'volume.cvd',
             'funding': 'other.fundingBasis'})
+        self.poi.delimit(volume=False)  # 巨量K柱暂不参与POI, 恢复时删掉这一行
         self.kLine.delimit(self.EX_NAME, [self.perpSym, self.spotSym], enableOf=True)
         self.vpvr.delimit(days=90, rolling=False)  # 90 天全局价值区(非滚动)
         self.cvd.delimit(days=90)
 
-        self._macroState = 'RANGE'
-        self._atr1d = 0.0
-        self._vp = (0.0, 0.0, 0.0)
-        self._fibUp: tuple[float, ...] = ()
-        self._fibDown: tuple[float, ...] = ()
-        self._poiMaster: list[PoiZone] = []
-        self._banned: list[tuple[float, float, str, float]] = []  # 失效区间: (low, high, 原因, 禁用时刻)
-
-        await self._rebuildSkeleton()
-        await self._refreshActivePois()
+        self._zones: dict[str, list[PoiZone]] = {}      # 周期 -> 该周期未合并区间
+        self._atr: dict[str, float] = {}                # 周期 -> 最新 ATR
+        self._active: dict[str, PoiZone] = {}           # 上次发布的区间(仅日志对比)
+        self._macro, self._vp, self._fibUp, self._fibDown = 'RANGE', (0.0, 0.0, 0.0), (), ()
+        self._funding = 0.5
+        for key in kGroups:
+            await getattr(self, f'update_{key}')('load', key)
 
     async def update_1d(self, tabId: str, timeKey: str) -> None:
-        await self._rebuildSkeleton()
+        await self._update('1d')
 
     async def update_4h(self, tabId: str, timeKey: str) -> None:
-        await self._refreshActivePois()
+        await self._update('4h')
 
     async def update_1h(self, tabId: str, timeKey: str) -> None:
-        await self._refreshActivePois()
+        await self._update('1h')
 
-    # ── 1D 骨架重建 ──
-    async def _rebuildSkeleton(self) -> None:
-        '重扫 1M/1W/1D 结构位, 刷新宏观态/Fib/骨架; 击穿与被消费的位不再入库'
-        p1m = await self.kLine.getHistory(self.perpSym, timeFrame='1M', days=750)
-        p1w = await self.kLine.getHistory(self.perpSym, timeFrame='1W', days=450)
-        p1d = await self.kLine.getHistory(self.perpSym, timeFrame='1D', days=365)
-        spot1d = await self.kLine.getHistory(self.spotSym, timeFrame='1D', days=120)
-        if p1d.empty() or len(p1d.raw()) < 30:
-            return
+    async def _update(self, key: str) -> None:
+        '取 K线 → 提取本组周期的 POI 缓存 →(1d)宏观 → 资金费率 → 合并发布'
+        frames = {}
+        for tf in kGroups[key]:
+            pdObj = await (self.kLine.getHistory(self.perpSym, timeFrame=tf, days=kFetch[tf]) if kFetch[tf]
+                           else self.kLine.getOrderFlow(self.perpSym, timeFrame=tf))
+            if pdObj.size() < kMinBars[tf]:
+                raise ValueError(f'[poiSentinel] {tf} K线不足: {pdObj.size()}<{kMinBars[tf]}')
+            # 巨量K柱暂不参与: 恢复时解开下面一行, 并删掉 load 中的 volume=False
+            # frames[tf] = self.ms.volAnomalyTa(pdObj.getIndicators(self.atr, self.ms)).raw()
+            frames[tf] = toFrame(pdObj.getIndicators(self.atr, self.ms))   # getIndicators 返回 pdData, 下游要 DataFrame
+            self._zones[tf] = self.poi.zones(frames[tf], tf)
+            self._atr[tf] = lastValue(frames[tf], 'atr')
 
-        df1d = self._calcBase(p1d, withVp=True)
-        last = df1d.iloc[-1]
-        atr1d = float(last['atr'])
-        poc, vah, val = float(last['poc']), float(last['vah']), float(last['val'])
-        spotCvd = self.cvd.calculateTa(spot1d).raw() if not spot1d.empty() else pd.DataFrame()
-        slope = float(spotCvd['cvd_slope'].iloc[-1]) if 'cvd_slope' in spotCvd else 0.0
-        macro = _classifyMacro(last, vah, val, slope)
+        if key == '1d':
+            # 宏观态: 创365日新高=价格发现; 站上VAH且现货CVD上行=多头; 跌破VAL且下行=空头; 其余震荡
+            df1d = frames['1D']
+            vp = toFrame(self.vpvr.calculateTa(df1d))
+            poc, vah, val, close = (lastValue(vp, col) for col in ('poc', 'vah', 'val', 'close'))
+            spot1d = await self.kLine.getHistory(self.spotSym, timeFrame='1D', days=120)
+            if spot1d.empty():
+                raise ValueError('[poiSentinel] 现货 1D K线为空')
+            slope = lastValue(toFrame(self.cvd.calculateTa(spot1d)), 'cvd_slope')
+            self._macro = next((name for name, hit in (
+                ('PRICE_DISCOVERY', bool(vp['is_price_discovery'].iloc[-1])),
+                ('BULLISH', close > vah and slope > 0),
+                ('BEARISH', close < val and slope < 0)) if hit), 'RANGE')
+            self._vp = (poc, vah, val)
+            # 仅价格发现阶段生成双向 Fib: 向上扩展给多头止盈, 向下回撤给空头止盈
+            swingHigh, swingLow = df1d['swing_high'].dropna(), df1d['swing_low'].dropna()
+            self._fibUp, self._fibDown = (), ()
+            if self._macro == 'PRICE_DISCOVERY' and not swingHigh.empty and not swingLow.empty \
+                    and swingHigh.iloc[-1] > swingLow.iloc[-1]:
+                hi, lo = float(swingHigh.iloc[-1]), float(swingLow.iloc[-1])
+                self._fibUp = tuple(self.ms.fibTargets(lo, hi).values())
+                self._fibDown = tuple(hi - (hi - lo) * ratio for ratio in (0.618, 1.0, 1.272))
 
-        # 各周期摆动点/巨量K转 POI, 半宽统一按各自周期 ATR(不再用 1D ATR 一刀切)
-        rawZones: list[PoiZone] = []
-        for tf, pdObj, bars in (('1M', p1m, 24), ('1W', p1w, 60), ('1D', p1d, 365)):
-            if pdObj.empty():
-                continue
-            subDf = self._calcBase(pdObj).tail(bars)
-            halfW = float(subDf['atr'].iloc[-1]) * self.HALF_ATR[tf]
-            rawZones.extend(self._extractZones(subDf, tf, halfW, self.WEIGHTS[tf]))
-
-        merged = self._mergeZones(rawZones, tol=self.TOL_1D * atr1d, dedupTol=0.15 * atr1d)
-        before = {round(z.mid, 4) for z in self._poiMaster}
-        merged = self._dropBreached(merged, df1d, atr1d, '1D')
-        merged = [z for z in merged if not self._isBanned(z.mid, atr1d)]
-        added = [z for z in merged if round(z.mid, 4) not in before]
-
-        fibUp, fibDown = self._fibTargets(df1d, macro)
-        self._macroState, self._atr1d = macro, atr1d
-        self._vp, self._fibUp, self._fibDown = (poc, vah, val), fibUp, fibDown
-        self._poiMaster = merged
-        log(f"[poiSentinel 1D] macro={macro} POI={len(merged)}(新增{len(added)}) atr1d={atr1d:.2f} "
-            f"禁用={len(self._banned)} vp={poc:.2f}/{vah:.2f}/{val:.2f} "
-            f"新增位={[(round(z.low, 1), round(z.high, 1), z.weight) for z in added[:5]]}")
-
-    # ── 4H/1H 增量合并与快照发布 ──
-    async def _refreshActivePois(self) -> None:
-        '4H: 合并 4H(可选 1H) 增量区并发布快照; 无 POI 可交易时立即重扫骨架'
-        p4h = await self.kLine.getOrderFlow(self.perpSym, timeFrame='4h')
-        if p4h.empty() or len(p4h.raw()) < 20:
-            return
-        df4h = self._calcBase(p4h)
-        atr4h = float(df4h['atr'].iloc[-1])
-        lastClose = float(df4h['close'].iloc[-1])
-        self._consumeDeletes(atr4h)
-        self._releaseBanned(lastClose)
-
-        extra: list[PoiZone] = []
-        if '4h' in self.MERGE_TIMEFRAMES:
-            extra.extend(self._extractZones(df4h.tail(50), '4h', atr4h * self.HALF_ATR['4h'], self.WEIGHTS['4h']))
-        if '1h' in self.MERGE_TIMEFRAMES:
-            p1h = await self.kLine.getOrderFlow(self.perpSym, timeFrame='1h')
-            if not p1h.empty():
-                df1h = self._calcBase(p1h)
-                halfW = float(df1h['atr'].iloc[-1]) * self.HALF_ATR['1h']
-                extra.extend(self._extractZones(df1h.tail(48), '1h', halfW, self.WEIGHTS['1h']))
-
-        fundingPct, crowdSide = await self._readFundingCrowd()
-        merged = self._mergeZones(list(self._poiMaster) + extra, tol=self.TOL_4H * atr4h,
-                                  dedupTol=0.15 * atr4h, crowdSide=crowdSide)
-        merged = self._dropBreached(merged, df4h, atr4h, '4H')
-        active = tuple(z for z in merged if z.weight >= self.MIN_WEIGHT and not self._isBanned(z.mid, atr4h))
-        if not active:
-            log(f"[poiSentinel] 4H 无可用 POI(骨架={len(self._poiMaster)}), 立即重扫骨架")
-            await self._rebuildSkeleton()
-            active = tuple(z for z in self._poiMaster if z.weight >= self.MIN_WEIGHT
-                           and not self._isBanned(z.mid, atr4h))
-
-        self.publishState('poiSnapshot', PoiSnapshot(
-            symbol=self.BASE_COIN, macroState=self._macroState,
-            atr1d=self._atr1d, atr4h=atr4h,
-            vpPoc=self._vp[0], vpVah=self._vp[1], vpVal=self._vp[2],
-            fundingPct=fundingPct, fibUp=self._fibUp, fibDown=self._fibDown,
-            activePois=active, updatedAt=time.time()))
-        log(f"[poiSentinel 4H] active={len(active)} 区间={[(round(z.low, 1), round(z.high, 1), z.weight) for z in active[:6]]} "
-            f"funding={fundingPct:.2f} crowd={crowdSide}")
-
-    # ── 失效位管理: 击穿 / 被下游消费 / 价格回到区间恢复 ──
-    def _dropBreached(self, zones: list[PoiZone], df, atr: float, tf: str) -> list[PoiZone]:
-        '上一根收盘在区间内、本根收盘穿出 => 该位失效(记入禁用名单), 影线刺穿不算'
-        if len(df) < 2:
-            return zones
-        prevClose = float(df['close'].iloc[-2])
-        lastClose = float(df['close'].iloc[-1])
-        kept: list[PoiZone] = []
-        for z in zones:
-            if z.low <= prevClose <= z.high and not (z.low <= lastClose <= z.high):
-                direction = '跌破' if lastClose < z.low else '涨破'
-                self._ban(z.low, z.high, f'{tf}收盘{direction}(prev={prevClose:.2f} now={lastClose:.2f})', z.poiId)
-                continue
-            kept.append(z)
-        return kept
-
-    def _consumeDeletes(self, atr: float) -> None:
-        '消费下游提交的删除请求: 骨架里能匹配到就删骨架位, 否则直接按请求区间禁用'
-        req = self.readState('main', 'poiDeleteQueue') or {}
-        tol = max(atr * self.BAN_TOL, 1e-9)
-        for item in req.values():
-            reason = item.get('reason', '下游消费')
-            mid = float(item.get('mid', 0.0))
-            hits = [z for z in self._poiMaster if abs(z.mid - mid) <= tol]
-            if hits:
-                for z in hits:
-                    self._ban(z.low, z.high, reason, z.poiId)
-                continue
-            self._ban(float(item.get('low', mid)), float(item.get('high', mid)), reason, '下游区间')
-
-    def _releaseBanned(self, price: float) -> None:
-        '价格重新回到被禁用区间且已过最短禁用时长 => 该位恢复有效'
-        now = time.time()
-        for low, high, reason, bannedAt in [b for b in self._banned
-                                            if b[0] <= price <= b[1] and now - b[3] >= self.BAN_HOLD]:
-            self._banned.remove((low, high, reason, bannedAt))
-            log(f"[poiSentinel +POI] 恢复 [{low:.2f},{high:.2f}] 原因=价格回到区间(原失效:{reason})")
-
-    def _ban(self, low: float, high: float, reason: str, tag: str = '') -> None:
-        '登记失效区间(去重)并打印原因, 供后续扫描过滤与恢复'
-        if any(abs(low - old[0]) < 1e-9 and abs(high - old[1]) < 1e-9 for old in self._banned):
-            return
-        self._banned.append((low, high, reason, time.time()))
-        log(f"[poiSentinel -POI] {tag or '区间'} [{low:.2f},{high:.2f}] 原因={reason}")
-
-    def _isBanned(self, mid: float, atr: float) -> bool:
-        '中心价落在任一禁用区间内(含容差)即视为失效'
-        tol = max(atr * self.BAN_TOL, 1e-9)
-        return any(low - tol <= mid <= high + tol for low, high, _, _ in self._banned)
-
-    # ── 指标与快照辅助 ──
-    def _calcBase(self, pdObj, withVp: bool = False) -> pd.DataFrame:
-        '基础列: ATR + 结构(摆动/等高低/新高) + 量能分位(rvol)'
-        df = self.atr.calculateTa(pdObj).raw()
-        df = self.ms.calculateTa(df).raw()
-        df = self.ms.volAnomalyTa(df).raw()
-        return self.vpvr.calculateTa(df).raw() if withVp else df
-
-    @staticmethod
-    def _fibTargets(df1d: pd.DataFrame, macro: str) -> tuple[tuple[float, ...], tuple[float, ...]]:
-        '仅在价格发现阶段生成双向 Fib: 向上扩展给多头止盈, 向下回撤给空头止盈'
-        if macro != 'PRICE_DISCOVERY':
-            return (), ()
-        sh, sl = df1d['swing_high'].dropna(), df1d['swing_low'].dropna()
-        if sh.empty or sl.empty:
-            return (), ()
-        hi, lo = float(sh.iloc[-1]), float(sl.iloc[-1])
-        span = hi - lo
-        if span <= 0:
-            return (), ()
-        up = tuple(lo + span * ratio for ratio in (1.272, 1.618, 2.0))
-        down = tuple(hi - span * ratio for ratio in (0.618, 1.0, 1.272))
-        return up, down
-
-    async def _readFundingCrowd(self) -> tuple[float, str]:
-        '资金费率分位 => (拥挤度分位, 拥挤方向)'
         req = evtReturn(kEvt_Market, 'storageSubscribe', eMarketId['gcFunding'], self.EX_NAME, self.perpSym, [])
-        pdFund = await req if req is not None else None
+        if req is None:
+            raise ValueError('[poiSentinel] 资金费率订阅无返回')
+        pdFund = await req
         if pdFund is None or pdFund.empty():
-            return 0.5, ''
-        df = self.funding.calculateTa(pdFund).raw()
-        pct = float(df['funding_pct'].iloc[-1])
-        crowd = 'LONG' if bool(df['crowd_long'].iloc[-1]) else ('SHORT' if bool(df['crowd_short'].iloc[-1]) else '')
-        return pct, crowd
+            raise ValueError('[poiSentinel] 资金费率数据为空')
+        self._funding = lastValue(toFrame(self.funding.calculateTa(pdFund)), 'funding_pct')
 
-    @staticmethod
-    def _extractZones(df: pd.DataFrame, tf: str, halfW: float, weight: int) -> list[PoiZone]:
-        zones: list[PoiZone] = []
-        for _, row in df.iterrows():
-            # 等高/等低=流动性磁铁(易被扫), 其余摆动点为防御墙
-            if pd.notna(row.get('swing_high')):
-                px = float(row['swing_high'])
-                kind = 'LIQUIDITY_MAGNET' if row.get('is_eqh') else 'DEFENSE_WALL'
-                zones.append(PoiZone(f"{tf}_SH", px - halfW, px + halfW, px, weight, kind, ((tf, 'SH', px),)))
-            if pd.notna(row.get('swing_low')):
-                px = float(row['swing_low'])
-                kind = 'LIQUIDITY_MAGNET' if row.get('is_eql') else 'DEFENSE_WALL'
-                zones.append(PoiZone(f"{tf}_SL", px - halfW, px + halfW, px, weight, kind, ((tf, 'SL', px),)))
-            if row.get('is_huge_vol'):
-                mid = float(row['huge_mid'])
-                zones.append(PoiZone(f"{tf}_HV", float(row['huge_low']), float(row['huge_high']),
-                                     mid, weight, 'DEFENSE_WALL', ((tf, 'HV', mid),)))
-        return zones
-
-    @staticmethod
-    def _mergeZones(zones: list[PoiZone], tol: float, dedupTol: float,crowdSide: str = '') -> list[PoiZone]:
-        if not zones or tol <= 0:
-            return []
-        buckets: list[dict] = []
-        for z in sorted(zones, key=lambda x: x.mid):
-            # 中心距超过 tol 就开新桶(单向聚桶, 不做全局最优聚类)
-            if not buckets or abs(z.mid - buckets[-1]['mid']) >= tol:
-                buckets.append({
-                    'low': z.low, 'high': z.high, 'mid': z.mid,
-                    'weight': z.weight, 'kind': z.kind, 'sources': list(z.sources)})
-                continue
-            cur = buckets[-1]
-            # 同周期同类型且中心价差 < dedupTol 跳过不叠加权重
-            newSrcs = [s for s in z.sources if not any(
-                e[0] == s[0] and e[1] == s[1] and abs(e[2] - s[2]) < dedupTol for e in cur['sources'])]
-            if not newSrcs:
-                continue
-            cur['low'] = min(cur['low'], z.low)
-            cur['high'] = max(cur['high'], z.high)
-            cur['mid'] = (cur['low'] + cur['high']) * 0.5
-            cur['weight'] += z.weight
-            cur['sources'].extend(newSrcs)
-            # 合并档内只要含流动性磁铁, 整档按磁铁处理
-            if z.kind == 'LIQUIDITY_MAGNET':
-                cur['kind'] = 'LIQUIDITY_MAGNET'
-
-        return [PoiZone(poiId=f"poi_{i}", low=b['low'], high=b['high'], mid=b['mid'],
-                        weight=b['weight'], kind=b['kind'], sources=tuple(b['sources']),
-                        crowdedSide=crowdSide) 
-                    for i, b in enumerate(buckets)]
+        if len(self._zones) < len(kTfs):
+            return  # load 首轮: 各周期还没取全, 不发布
+        merged = self.poi.merge(zone for zones in self._zones.values() for zone in zones)
+        active = tuple(zone for zone in merged if zone.weight >= self.MIN_WEIGHT)
+        self.publishState('poiSnapshot', PoiSnapshot(
+            symbol=self.BASE_COIN, macroState=self._macro,
+            atr1d=self._atr['1D'], atr4h=self._atr['4h'],
+            vpPoc=self._vp[0], vpVah=self._vp[1], vpVal=self._vp[2],
+            fundingPct=self._funding, fibUp=self._fibUp, fibDown=self._fibDown,
+            activePois=active, updatedAt=time.time()))
+        # 日志: S/R 标识 + 合并周期, 如 +S[1D,4h] 64210~64480 w5; 数据结构见 PoiZone, 此处只是打印
+        now = {zone.key: zone for zone in active}
+        fmt = lambda z: f"{z.side}[{','.join(z.cycles)}] {z.low:.6g}~{z.high:.6g} w{z.weight}"
+        added = [fmt(z) for k, z in now.items() if k not in self._active]
+        removed = [fmt(z) for k, z in self._active.items() if k not in now]
+        self._active = now
+        log(f"[poiSentinel cycle[{key}]] macro={self._macro} funding={self._funding:.2f} active={len(active)} "
+            f"+{added} -{removed}")

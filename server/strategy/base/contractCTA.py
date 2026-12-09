@@ -39,15 +39,19 @@ class contractCTA(baseCTA):
     def __init__(self):
         super().__init__()
         self._symbol = ''
+        self.blockReason = ''   # 最近一次被拦的原因(放行时清空), 供策略日志使用
         self.setRiskStyle(self.RISK_STYLE)
 
     # ── 风险风格 ──
+    def _styleParams(self, style: str, override: dict | None = None) -> dict:
+        '风格表 + 类级覆盖 + 临时覆盖, 夹到硬边界; 风格名写错直接抛错(风控参数不能静默换档)'
+        if style not in kRiskStyles:
+            raise ValueError(f'[{self.name()}] 未知风险风格: {style}, 可选 {tuple(kRiskStyles)}')
+        return self._clampRisk({**kRiskStyles[style], **self.RISK_OVERRIDE, **(override or {})})
+
     def setRiskStyle(self, style: str, override: dict | None = None) -> None:
         '设置默认风险风格, 重复设置会重置连亏/冷却状态'
-        if style not in kRiskStyles:
-            warn(f'[{self.name()}] 未知风险风格: {style}, 回退 medium')
-            style = 'medium'
-        params = self._clampRisk({**kRiskStyles[style], **self.RISK_OVERRIDE, **(override or {})})
+        params = self._styleParams(style, override)
         self.style = style
         for key in kRiskKeys:
             setattr(self, key, params[key])
@@ -57,10 +61,7 @@ class contractCTA(baseCTA):
         '取本次下单生效的风险参数: style 为空用当前默认, 否则临时套用该风格(不改默认)'
         if not style:
             return {key: getattr(self, key) for key in kRiskKeys}
-        if style not in kRiskStyles:
-            warn(f'[{self.name()}] 未知风险风格: {style}, 本次下单用默认')
-            return {key: getattr(self, key) for key in kRiskKeys}
-        return self._clampRisk({**kRiskStyles[style], **self.RISK_OVERRIDE})
+        return self._styleParams(style)
 
     def _clampRisk(self, params: dict) -> dict:
         '夹到硬边界: 止损区间不得宽于 oms, 且止损距离×杠杆必须小于 1(先止损后爆仓)'
@@ -99,36 +100,44 @@ class contractCTA(baseCTA):
         result = evtReturn(kEvt_Market, 'marketMgr', eMarketId['gRiskGate'], self._exName)
         return result if isinstance(result, tuple) else (True, '')
 
+    def _block(self, reason: str) -> None:
+        '记录拦截原因并返回 None(下单链路统一出口)'
+        self.blockReason = reason
+        return None
+
     # ── 以损定仓 ──
     def calcSizing(self, plan: orderPlan, params: dict | None = None) -> dict | None:
-        '单笔风险预算 / 止损距离 => 名义仓位; 不满足RR或资金不足返回 None'
+        '单笔风险预算 / 止损距离 => 名义仓位; 不满足条件返回 None, 原因见 blockReason'
         params = params or self._riskParams(plan.style)
         equity = self.equity()
         riskUnit = abs(plan.entry - plan.stop)
         reward = (plan.tp1 - plan.entry) if plan.side == kLong else (plan.entry - plan.tp1)
-        if equity <= 0 or riskUnit <= 0 or reward <= 0 or plan.entry <= 0:
-            return None
+        if equity <= 0:
+            return self._block('账户净值<=0')
+        if riskUnit <= 0 or reward <= 0 or plan.entry <= 0:
+            return self._block(f'止损/止盈方向异常 risk={riskUnit:.6g} reward={reward:.6g} entry={plan.entry:.6g}')
         distPct = riskUnit / plan.entry
         if not params['minStopPct'] <= distPct <= params['maxStopPct']:
-            return None
+            return self._block(f'止损距离{distPct:.3%}不在[{params["minStopPct"]:.3%},{params["maxStopPct"]:.3%}]')
         rr = reward / riskUnit
         if rr < params['minRR']:
-            return None
+            return self._block(f'RR={rr:.2f}<{params["minRR"]}')
         riskPct = params['riskPct'] * plan.riskMult * (0.5 if self.halfRiskNext else 1.0)
         notional = equity * riskPct / riskUnit * plan.entry
         if not math.isfinite(notional) or notional <= 0:
-            return None
+            return self._block(f'仓位非有限数 notional={notional}')
         return {'notional': notional, 'riskUnit': riskUnit, 'rr': rr, 'riskPct': riskPct}
 
     def buildOrder(self, plan: orderPlan) -> dict | None:
-        '下单参数包(仓位/杠杆/止损): 冷却与账户熔断在这里拦, 被拦返回 None'
+        '下单参数包(仓位/杠杆/止损): 冷却与账户熔断在这里拦, 被拦返回 None(原因见 blockReason)'
+        self.blockReason = ''
         if self.isSleeping():
             warn(f'[{self.name()}] 连亏冷却中, 剩余 {self.sleepRemain / 60:.0f}min')
-            return None
+            return self._block(f'连亏冷却中, 剩余{self.sleepRemain / 60:.0f}min')
         allowed, reason = self.riskGate()
         if not allowed:
             warn(f'[{self.name()}] 账户熔断拦截: {reason}')
-            return None
+            return self._block(f'账户熔断: {reason}')
         params = self._riskParams(plan.style)
         sizing = self.calcSizing(plan, params)
         if sizing is None:
@@ -137,7 +146,7 @@ class contractCTA(baseCTA):
                 'lv': params['leverage'], 'stopPrice': plan.stop, **sizing}
 
     def openByRisk(self, plan: orderPlan) -> dict | None:
-        '过风控后市价开仓, 返回订单参数包; 被拦返回 None'
+        '过风控后市价开仓, 返回订单参数包; 被拦返回 None(原因见 blockReason)'
         order = self.buildOrder(plan)
         if order is None:
             return None
@@ -175,4 +184,5 @@ class contractCTA(baseCTA):
     def riskSnapshot(self) -> dict:
         return {'style': self.style, 'riskPct': self.riskPct, 'leverage': self.leverage,
                 'minRR': self.minRR, 'lossStreak': self.lossStreak,
-                'sleepRemainSec': round(self.sleepRemain), 'halfRiskNext': self.halfRiskNext}
+                'sleepRemainSec': round(self.sleepRemain), 'halfRiskNext': self.halfRiskNext,
+                'blockReason': self.blockReason}

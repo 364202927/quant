@@ -105,8 +105,7 @@ class task:
         try:
             return self._evtProcess(*args)
         except Exception as e:
-            warn(f"[task:{self.get('className')}] 策略回调异常: {e}")
-            traceback.print_exc()
+            warn(f"[task:{self.get('className')}] 策略回调异常: {e}\n{traceback.format_exc()}")
             return True
 
     def _evtProcess(self, *args):
@@ -165,5 +164,4 @@ class task:
         except asyncio.CancelledError:
             raise
         except Exception as exception:
-            warn(f"[task:{self.get('className')}] 异步回调异常: {exception}")
-            traceback.print_exc()
+            warn(f"[task:{self.get('className')}] 异步回调异常: {exception}\n{traceback.format_exc()}")

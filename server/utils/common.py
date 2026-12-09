@@ -380,7 +380,7 @@ def rtWeb(data: dict) -> dict[str, Any]:
 def spawnTask(coro, name: str):
     if not kMonitorEnable:
         return asyncio.create_task(coro)
-    from server.utils.logger import err, warn
+    from server.utils.logger import err
     loop = asyncio.get_running_loop()
     start = loop.time()
     task = asyncio.create_task(coro, name=name)
@@ -392,8 +392,9 @@ def spawnTask(coro, name: str):
         if exc is not None:
             err(f"[monitor] 协程崩溃 task={name} 耗时={elapsed:.2f}s: {exc}\n"
                 + ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
-        elif elapsed > kMonitorSlowSec:
-            warn(f"[monitor] 协程耗时过长 task={name} 耗时={elapsed:.2f}s")
+        # 慢耗时告警临时停用: 交易所冷启动/REST 排队属正常, 只保留崩溃日志
+        # elif elapsed > kMonitorSlowSec:
+        #     warn(f"[monitor] 协程耗时过长 task={name} 耗时={elapsed:.2f}s")
     task.add_done_callback(_onDone)
     return task
 
@@ -404,7 +405,7 @@ async def threadCall(obj, fn, *args, **kwargs):
     loop = asyncio.get_running_loop()
     if not kMonitorEnable:
         return await loop.run_in_executor(obj._executor, partial(fn, *args, **kwargs))
-    from server.utils.logger import err, warn
+    from server.utils.logger import err
     start = loop.time()
     try:
         return await loop.run_in_executor(obj._executor, partial(fn, *args, **kwargs))
@@ -412,7 +413,8 @@ async def threadCall(obj, fn, *args, **kwargs):
         err(f"[monitor] 线程调用异常 fn={fn.__qualname__} obj={type(obj).__name__} "
             f"耗时={loop.time()-start:.2f}s: {e}")
         raise
-    finally:
-        elapsed = loop.time() - start
-        if elapsed > kMonitorSlowSec:
-            warn(f"[monitor] 线程调用耗时过长 fn={fn.__qualname__} obj={type(obj).__name__} 耗时={elapsed:.2f}s")
+    # 慢耗时告警临时停用: 交易所 REST 排队/网络延迟属正常, 只保留异常日志
+    # finally:
+    #     elapsed = loop.time() - start
+    #     if elapsed > kMonitorSlowSec:
+    #         warn(f"[monitor] 线程调用耗时过长 fn={fn.__qualname__} obj={type(obj).__name__} 耗时={elapsed:.2f}s")
