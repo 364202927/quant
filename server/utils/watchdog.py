@@ -3,8 +3,8 @@ from server.utils.decoratorTool import extInterface
 from server.utils.fileConfig import g_config
 from server.utils.logger import warn
 
-kCheckInterval = 0.1    # 采样间隔(秒)
-kDefaultThreshold = 0.5 # 告警阈值(秒): 单次迭代实际耗时超过 采样间隔+阈值 就告警
+kCheckInterval = 0.25   # 采样间隔(秒): 4次/秒, 自身开销可忽略, 保证能测出 0.75s 级阻塞
+kDefaultThreshold = 0.75 # 告警阈值(秒): 单次迭代实际耗时超过 采样间隔+阈值(合计 1.0s) 才告警
 
 class watchdog(extInterface):
     "事件循环阻塞探测器: 定期测量loop被占用的滞后时间,超阈值告警"

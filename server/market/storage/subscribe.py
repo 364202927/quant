@@ -343,6 +343,16 @@ class storageSubscribe:
         elif cache.empty():
             err(f"[subscribe] K线初始化无数据, 等待重试: {canonical}/{symbol}")
             return
+        # 中间空档(历史补数失败留下的洞)只能在这里补: 尾巴是否掉队由调用方判断, 相邻间隔 > 1.5 根即为洞
+        step = pd.Timedelta(seconds=timeFrame2Float(kKlineTimeframe))
+        times = pd.to_datetime(cache.raw()['candle_begin_time']).sort_values()
+        for index in np.flatnonzero(times.diff() > step * 1.5):
+            start, end = times.iloc[index - 1], times.iloc[index]
+            fill = await self._fetchKline(exchange, symbol, [start + step, end], 0)
+            if fill is None:
+                warn(f"[subscribe] K线缺口补取失败 {canonical}/{symbol}: {start} ~ {end}")
+                continue
+            cache.pfConcat(fill[list(kKlineHead)])
         self._applyFunding(cache, funding, baseFirst)
         slot['ready'].set()
         bigCatchUp = frame is not None and len(frame) > 1000
@@ -395,7 +405,9 @@ class storageSubscribe:
 
     async def _fallback(self, canonical: str, exchange: baseExchange, symbol: str) -> None:
         slot = self._buffer[canonical][symbol]
-        frame = await self._fetchKline(exchange, symbol, [], 2)
+        # 从缓存最后一根往后取, 而不是"只要最新一根": 掉队 1~2 根时也能连续接上, 不会跨过空档
+        lastTime = slot['kLine'].raw(-1, 'candle_begin_time')
+        frame = await self._fetchKline(exchange, symbol, [lastTime, 'now'], 0)
         if frame is None:
             return
         closedFrame = frame.iloc[:-1] if len(frame) > 1 else frame

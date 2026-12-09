@@ -279,7 +279,8 @@ class pdData:
         sampled = pf.resample(rule, on=t, closed='left', label='left').agg(agg)
         if isLocal:
             sampled.index -= offset
-        return finish(sampled.dropna(how='all').reset_index())
+        # 空桶不是K线: OHLC 为 NaN 而 vol 被 sum 成 0, dropna(how='all') 会放过它, 必须按 OHLC 丢
+        return finish(sampled.dropna(subset=[col for col in self._ohlcvAgg if col in sampled.columns]).reset_index())
 
     def save2File(self, fileName: str) -> None:
         if self.empty():
