@@ -140,6 +140,9 @@ class gateway:
             clientOrderId=item.get('clientOrderId')
         )
         if not result:
+            # 网络超时时交易所可能已成交, 这里的"无返回"不等于"下单失败"
+            warn(f"[gateway:{self._exName}] 下单结果未知(网络异常?) {symbol} "
+                 f"{item.get('posSide', '')} {item.get('totelPrice', '')}")
             raise RuntimeError("交易所未返回订单数据")
         status = str(result.get('status') or '').lower() if isinstance(result, dict) else ''
         if status in kOrderFailedStatuses:

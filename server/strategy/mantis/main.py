@@ -211,7 +211,8 @@ class main(contractCTA, testTrade):
         perp1h = await self.kLine.getOrderFlow(self.perpSym, timeFrame='1h')
         spot1h = await self.kLine.getOrderFlow(self.spotSym, timeFrame='1h')
         if perp1h.empty() or spot1h.empty():
-            raise ValueError('1h K线为空')
+            warn('[mantis] 1h K线为空(行情断流?), 跳过本轮')
+            return
         df = toFrame(perp1h.getIndicators(self.atr, self.cvd))
         sDf = toFrame(self.cvd.calculateTa(spot1h))
         self.atr1h = lastValue(df, 'atr')
@@ -228,7 +229,8 @@ class main(contractCTA, testTrade):
     async def update_5m(self, tabId: str, timeKey: str) -> None:
         perp5m = await self.kLine.getOrderFlow(self.perpSym, timeFrame='5m')
         if perp5m.empty():
-            raise ValueError('5m K线为空')
+            warn('[mantis] 5m K线为空(行情断流?), 跳过本轮')
+            return
         df = toFrame(perp5m.getIndicators(self.atr))
         self.oi.apply(df)
         self.df5m = df
@@ -255,7 +257,8 @@ class main(contractCTA, testTrade):
         '每分钟更新 3m 位移(级联用); 仅 READY 态继续: 亚型匹配 => 级联/流硬门槛 => 打分 => 下单'
         perp1m = await self.kLine.getCandles(self.perpSym, timeFrame='1m')
         if perp1m.empty():
-            raise ValueError('1m K线为空')
+            warn('[mantis] 1m K线为空(行情断流?), 跳过本轮')
+            return
         df1m = toFrame(self.pa.calculateTa(perp1m))
         self.move3m = lastValue(df1m, 'move_3m')
         if self.state != 'READY' or self.isSleeping():
@@ -266,7 +269,8 @@ class main(contractCTA, testTrade):
         self.last1mTs = barTs
         spot1m = await self.kLine.getCandles(self.spotSym, timeFrame='1m')
         if spot1m.empty():
-            raise ValueError('现货 1m K线为空')
+            warn('[mantis] 现货 1m K线为空(行情断流?), 跳过本轮')
+            return
         if self.state != 'READY':
             return  # await 期间 1s 盯盘可能已改状态
         self.ms.applyVolAnomaly(df1m)

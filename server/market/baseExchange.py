@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from server.market import (kSpot, kSwap, kFuture, kDelivery, kBuy, kSell,
                            kShort, kLong, kMarket, kLimit, eMarketId, kCancel,
                            kOrderFailedStatuses)
-from server.utils import switch, switchFn, tryCatch, slit, str2ms, pdData, err, log, timeFrame2Float, evtFireAsync, kEvt_Market, threadCall, spawnTask
+from server.utils import switch, switchFn, tryCatch, tryCall, slit, str2ms, pdData, err, log, warn, timeFrame2Float, evtFireAsync, kEvt_Market, threadCall, spawnTask
 
 kSymbol = 'coinInfo'
 kWsConnectTimeout = 30
@@ -321,7 +321,15 @@ class baseExchange:
         self._klineWs[category] = client
         return client
 
-    async def watchKlines(self, category: str, symbols: list[str], timeframe: str = '5m') -> dict[str, list]:
+    async def _wsCall(self, coro, label: str):
+        "WS兼容层: 各交易所的订阅方法都从这里过, 网络异常统一 warn 并返回None(失败哨兵)"
+        try:
+            return await coro
+        except ccxt.NetworkError as exception:
+            warn(f"[{self.get('id')}] {label}网络异常: {exception}")
+            return None
+
+    async def watchKlines(self, category: str, symbols: list[str], timeframe: str = '5m') -> dict[str, list] | None:
         symbolMap: dict[str, str] = {}
         subscriptions: list[list[str]] = []
         for symbol in symbols:
@@ -333,7 +341,10 @@ class baseExchange:
             subscriptions.append([unified, timeframe])
         if not subscriptions:
             return {}
-        result = await self._klineWsClient(category).watch_ohlcv_for_symbols(subscriptions, limit=1)
+        result = await self._wsCall(
+            self._klineWsClient(category).watch_ohlcv_for_symbols(subscriptions, limit=1), f'K线WS {category}')
+        if result is None:
+            return None
         latest: dict[str, list] = {}
         for unified, timeframes in result.items():
             candles = timeframes.get(timeframe, []) if isinstance(timeframes, dict) else []
@@ -341,7 +352,8 @@ class baseExchange:
                 latest[symbolMap[unified]] = candles[-1]
         return latest
 
-    async def watchLiquidations(self, symbols: list[str]) -> list[dict]:
+    async def watchLiquidations(self, symbols: list[str]) -> list[dict] | None:
+        "None=网络失败, []=该交易所未实现强平流, 两者不能混"
         return []
 
     def trades(self, symbol: str, limit: int = 500) -> list[dict]:
@@ -365,8 +377,9 @@ class baseExchange:
         params = self._orderParams(category)
         if category == kSpot and clientOrderId:
             params = {**params, 'newClientOrderId': clientOrderId}
-        return self._ccxt.edit_order(str(orderID), symbolInfo.get('symbol') or symbolInfo.get('id'),
-                                     'limit', side, amount, price, params)
+        return tryCatch(lambda: self._ccxt.edit_order(
+            str(orderID), symbolInfo.get('symbol') or symbolInfo.get('id'),
+            'limit', side, amount, price, params))
 
     def _orderParams(self, category: str) -> dict:
         return {}

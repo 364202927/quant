@@ -2,7 +2,6 @@ import asyncio,time
 import json
 import math
 from typing import Any, Coroutine
-import ccxt
 import numpy as np
 import pandas as pd
 from server.market import (
@@ -267,58 +266,62 @@ class storageSubscribe:
         name = f"K线WS {canonical}/{category}"
         delay = 5.0
         while True:
+            updates = None
             try:
                 updates = await asyncio.wait_for(
                     exchange.watchKlines(category, symbols, kWsKlineTimeframe), timeout=kWsKlineTimeout)
-                delay = 5.0
-                self._markWsOk(name, f", 本批 {len(updates)} 个交易对")
-                nowTs = time.time()
-                for symbol, candle in updates.items():
-                    self._latestPriceSlot[(canonical, symbol)] = (float(candle[4]), nowTs)
-                if not updates:
-                    await asyncio.sleep(0.1)
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:
-                self._markWsFail(name)
                 warn(f"[subscribe] {name} {kWsKlineTimeout:.0f}s 无推送, 重建订阅")
-                await asyncio.sleep(delay)
-                delay = min(delay * 1.5, 60.0)
-            except ccxt.BaseError as exception:
+            except Exception as exception:   # 兜底: 非网络异常不能让监听协程静默死掉(死了没人重启)
+                warn(f"[subscribe] {name} 异常: {exception}")
+            if updates is None:              # exchange 已 warn; None=失败, 与"正常空推送"区分开
                 self._markWsFail(name)
-                warn(f"[subscribe] K线WS网络异常 {canonical}/{category}: {exception}, {delay:.0f}s后重试")
                 await asyncio.sleep(delay)
                 delay = min(delay * 1.5, 60.0)
+                continue
+            delay = 5.0
+            self._markWsOk(name, f", 本批 {len(updates)} 个交易对")
+            nowTs = time.time()
+            for symbol, candle in updates.items():
+                self._latestPriceSlot[(canonical, symbol)] = (float(candle[4]), nowTs)
+            if not updates:
+                await asyncio.sleep(0.1)
 
     async def _watchLiqLoop(self, canonical: str, exchange: baseExchange, symbols: list[str]) -> None:
         name = f"强平WS {canonical}"
         delay = 5.0
         while True:
+            liqs = None
+            stalled = False
             try:
                 liqs = await asyncio.wait_for(
                     exchange.watchLiquidations(symbols), timeout=kLiqWatchTimeout)
-                delay = 5.0
-                self._markWsOk(name, f", 本批 {len(liqs)} 笔")
-                for item in liqs:
-                    slot = self._buffer.get(canonical, {}).get(item['symbol'])
-                    if slot is not None:
-                        slot['liqBuffer']['long'] += item['liq_long']
-                        slot['liqBuffer']['short'] += item['liq_short']
-                if not liqs:
-                    # 交易所未实现强平流时基类立即返回[], 不睡就会把事件循环空转成100%CPU
-                    await asyncio.sleep(1.0)
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:
                 # 强平流静默不等于故障, 因此不打恢复日志, 只说明这次等待被重建
+                stalled = True
                 warn(f"[subscribe] {name} {kLiqWatchTimeout / 60:.0f}min 无强平推送, 重建订阅")
+            except Exception as exception:
+                warn(f"[subscribe] {name} 异常: {exception}")
+            if liqs is None:
+                if not stalled:
+                    self._markWsFail(name)
                 await asyncio.sleep(delay)
                 delay = min(delay * 1.5, 60.0)
-            except ccxt.BaseError as exception:
-                self._markWsFail(name)
-                warn(f"[subscribe] 强平WS网络异常 {canonical}: {exception}, {delay:.0f}s后重试")
-                await asyncio.sleep(delay)
-                delay = min(delay * 1.5, 60.0)
+                continue
+            delay = 5.0
+            self._markWsOk(name, f", 本批 {len(liqs)} 笔")
+            for item in liqs:
+                slot = self._buffer.get(canonical, {}).get(item['symbol'])
+                if slot is not None:
+                    slot['liqBuffer']['long'] += item['liq_long']
+                    slot['liqBuffer']['short'] += item['liq_short']
+            if not liqs:
+                # 交易所未实现强平流时基类立即返回[], 不睡就会把事件循环空转成100%CPU
+                await asyncio.sleep(1.0)
 
     def _scheduleRefresh(self, canonical: str, exchange: baseExchange, symbol: str, initial: bool) -> None:
         key = (canonical, symbol)
@@ -330,17 +333,9 @@ class storageSubscribe:
         self._refreshTasks[key] = task
         task.add_done_callback(lambda t: self._refreshTasks.pop(key, None) if self._refreshTasks.get(key) is t else None)
 
-    @staticmethod
-    async def _safeApi(exchange: baseExchange, fn, *args) -> Any:
-        try:
-            return await threadCall(exchange, fn, *args)
-        except ccxt.BaseError as exception:
-            warn(f"[subscribe] 交易所API异常 {exchange.get('id')}.{fn.__name__}: {exception}")
-            return None
-
     async def _fetchKline(self, exchange: baseExchange, symbol: str, seTime: list,
                           limit: int, timeframe: str = kKlineTimeframe) -> pd.DataFrame | None:
-        frame = await self._safeApi(exchange, exchange.getKline, symbol, seTime, timeframe, limit)
+        frame = await threadCall(exchange, exchange.getKline, symbol, seTime, timeframe, limit)
         return None if frame is None or frame.empty else frame
 
     @staticmethod
@@ -391,7 +386,7 @@ class storageSubscribe:
             frame = await self._fetchKline(exchange, symbol, seTime, 0)
         baseFirst = cache.raw()['candle_begin_time'].iloc[0] if not cache.empty() else (
             frame['candle_begin_time'].iloc[0] if frame is not None else None)
-        funding = await self._safeApi(exchange, exchange.fundingHistory, symbol, [baseFirst, 'now']) if baseFirst else None
+        funding = await threadCall(exchange, exchange.fundingHistory, symbol, [baseFirst, 'now']) if baseFirst else None
 
         if frame is not None:
             klineFrame = frame[list(kKlineHead)]
@@ -442,8 +437,8 @@ class storageSubscribe:
         baseFirst = ofCache.raw()['candle_begin_time'].iloc[0] if not ofCache.empty() else (
             ofDf['candle_begin_time'].iloc[0] if ofDf is not None else None)
         if baseFirst is not None:
-            oiFrame = await self._safeApi(exchange, exchange.getOiHist, symbol, [baseFirst, 'now'], kKlineTimeframe, 0)
-            depthRaw = await self._safeApi(exchange, exchange.depth, symbol, kDepthLevels)
+            oiFrame = await threadCall(exchange, exchange.getOiHist, symbol, [baseFirst, 'now'], kKlineTimeframe, 0)
+            depthRaw = await threadCall(exchange, exchange.depth, symbol, kDepthLevels)
             bidsJson, asksJson = _compressDepth(depthRaw)
             if ofDf is not None and oiFrame is not None and not oiFrame.empty:
                 ofDf = pd.merge(ofDf, oiFrame, on='candle_begin_time', how='left')
@@ -473,7 +468,7 @@ class storageSubscribe:
             return
         lastRow = closedFrame.iloc[-1]
         beginTime = lastRow['candle_begin_time']
-        funding = await self._safeApi(exchange, exchange.fundingHistory, symbol,
+        funding = await threadCall(exchange, exchange.fundingHistory, symbol,
                                       [beginTime - pd.Timedelta(hours=8), 'now'])
         klineFrame = closedFrame[list(kKlineHead)]
         if funding is not None and not funding.empty:
@@ -484,13 +479,13 @@ class storageSubscribe:
         if not slot['enableOf']:
             return
         oiVal, oiUsdt = np.nan, np.nan
-        oiFrame = await self._safeApi(exchange, exchange.getOiHist, symbol, [], kKlineTimeframe, 2)
+        oiFrame = await threadCall(exchange, exchange.getOiHist, symbol, [], kKlineTimeframe, 2)
         if oiFrame is not None and not oiFrame.empty:
             matched = oiFrame[oiFrame['candle_begin_time'] == beginTime]
             targetOi = matched.iloc[-1] if not matched.empty else oiFrame.iloc[-1]
             oiVal, oiUsdt = float(targetOi['oi']), float(targetOi['oi_val'])
 
-        bidsJson, asksJson = _compressDepth(await self._safeApi(exchange, exchange.depth, symbol, kDepthLevels))
+        bidsJson, asksJson = _compressDepth(await threadCall(exchange, exchange.depth, symbol, kDepthLevels))
         liqLong, liqShort = slot['liqBuffer']['long'], slot['liqBuffer']['short']
         slot['liqBuffer'] = {'long': 0.0, 'short': 0.0}
         slot['orderFlow'].dataConcat({
@@ -545,8 +540,8 @@ class storageSubscribe:
         if closed.empty:
             return
 
-        bidsJson, asksJson = _compressDepth(await self._safeApi(exchange, exchange.depth, symbol, kDepthLevels))
-        liveOi = await self._safeApi(exchange, exchange.openInterest, symbol)
+        bidsJson, asksJson = _compressDepth(await threadCall(exchange, exchange.depth, symbol, kDepthLevels))
+        liveOi = await threadCall(exchange, exchange.openInterest, symbol)
         prevOi = heat.raw(-1, 'oi') if not heat.empty() else np.nan
         prevOiVal = heat.raw(-1, 'oi_val') if not heat.empty() else np.nan
         rows = []
@@ -623,7 +618,7 @@ class storageSubscribe:
     async def _fundingData(self, exName: str, symbol: str, seTime: list) -> pdData:
         _, exchange = self._canonicalExchange(exName)
         head = ("candle_begin_time", "funding_bps")
-        frame = await self._safeApi(exchange, exchange.fundingHistory, symbol, seTime)
+        frame = await threadCall(exchange, exchange.fundingHistory, symbol, seTime)
         if frame is None or frame.empty:
             return pdData(head=head)
         return pdData(head=head, data=frame, style='copy')

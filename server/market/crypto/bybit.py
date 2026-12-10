@@ -126,13 +126,13 @@ class bybit(baseExchange):
         elif state == 'cancel':
             params['orderId'] = orderId
 
-        rt = tryCatch(lambda: switchFn({
+        ok, rt = tryCall(lambda: switchFn({
             kBuy: self._ccxt.privatePostV5OrderCreate,
             kSell: self._ccxt.privatePostV5OrderCreate,
             'cancel': self._ccxt.privatePostV5OrderCancel
         }, key=state, params=params))
 
-        if not rt or rt.get('retCode') != 0:
+        if not ok or not rt or rt.get('retCode') != 0:
             err("bybit order error:", rt)
             return None
 
@@ -146,7 +146,8 @@ class bybit(baseExchange):
             'symbol': symbol,
             'orderId': orderId
         }
-        return tryCatch(lambda: self._ccxt.privatePostV5OrderCancel(params=params))
+        ok, rt = tryCall(lambda: self._ccxt.privatePostV5OrderCancel(params=params))
+        return rt if ok else None
 
     def _batchOrders(self, category: str, orders: list[dict]):
         """批量下单，最多10单"""
@@ -172,8 +173,8 @@ class bybit(baseExchange):
             requestList.append(item)
 
         params = {'category': category, 'request': requestList}
-        rt = tryCatch(lambda: self._ccxt.privatePostV5OrderCreateBatch(params=params))
-        if not rt or rt.get('retCode') != 0:
+        ok, rt = tryCall(lambda: self._ccxt.privatePostV5OrderCreateBatch(params=params))
+        if not ok or not rt or rt.get('retCode') != 0:
             err("bybit batchOrders error:", rt)
             return None
         return rt.get('result', {}).get('list', [])
@@ -195,11 +196,12 @@ class bybit(baseExchange):
         elif state == 'cancel':
             params['orderId'] = kwargs['orderId']
 
-        return tryCatch(lambda: switchFn({
+        ok, rt = tryCall(lambda: switchFn({
             kBuy: self._ccxt.privatePostV5OrderCreate,
             kSell: self._ccxt.privatePostV5OrderCreate,
             'cancel': self._ccxt.privatePostV5OrderCancel
         }, key=state, params=params))
+        return rt if ok else None
 
     def optionFind(self, symbol: str, orderId: str | None = None, limit: int = 1):
         """查询期权订单"""
@@ -227,7 +229,8 @@ class bybit(baseExchange):
             'buyLeverage': str(leverage),
             'sellLeverage': str(leverage)
         }
-        return tryCatch(lambda: self._ccxt.privatePostV5PositionSetLeverage(params=params))
+        ok, rt = tryCall(lambda: self._ccxt.privatePostV5PositionSetLeverage(params=params))
+        return rt if ok else None
 
     def setLeverage(self, symbol: str, leverage: int, category: str = kLinear):
         """设置杠杆"""
@@ -239,11 +242,13 @@ class bybit(baseExchange):
         params = {'category': category, 'mode': mode}
         if symbol:
             params['symbol'] = symbol
-        return tryCatch(lambda: self._ccxt.privatePostV5PositionSwitchMode(params=params))
+        ok, rt = tryCall(lambda: self._ccxt.privatePostV5PositionSwitchMode(params=params))
+        return rt if ok else None
 
     def setMarginMode(self, marginMode: str = 'REGULAR_MARGIN'):
         """设置保证金模式 marginMode: 'REGULAR_MARGIN'(普通) / 'PORTFOLIO_MARGIN'(组合保证金)"""
-        return tryCatch(lambda: self._ccxt.privatePostV5AccountSetMarginMode(params={'setMarginMode': marginMode}))
+        ok, rt = tryCall(lambda: self._ccxt.privatePostV5AccountSetMarginMode(params={'setMarginMode': marginMode}))
+        return rt if ok else None
 
     def _marketKline(self, symbol: str, beginTime: int | None, endTime: int | None,
                      timeframe: str = '5m', limit: int = 0) -> pd.DataFrame | None:
@@ -350,7 +355,8 @@ class bybit(baseExchange):
         params = {'category': category}
         if symbol:
             params['symbol'] = symbol
-        return tryCatch(lambda: self._ccxt.privatePostV5OrderCancelAll(params=params))
+        ok, rt = tryCall(lambda: self._ccxt.privatePostV5OrderCancelAll(params=params))
+        return rt if ok else None
 
     @staticmethod
     def _bybitPosIdx(posSide: str) -> int:

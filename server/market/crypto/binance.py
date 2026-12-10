@@ -183,7 +183,8 @@ class binance(baseExchange):
                 item['timeInForce'] = order.get('timeInForce', 'GTC')
             batchList.append(item)
         params = {'batchOrders': json.dumps(batchList), 'timestamp': binanceTimestamp()}
-        return tryCatch(lambda: self._ccxt.papiPostUmBatchOrders(params=params))
+        ok, rt = tryCall(lambda: self._ccxt.papiPostUmBatchOrders(params=params))
+        return rt if ok else None
 
     # ── K线 (同时返回OHLCV与主动买卖成交量列) ──
     def _marketKline(self, symbol: str, beginTime: int | None, endTime: int | None = None,
@@ -275,7 +276,7 @@ class binance(baseExchange):
         }
 
     # ── 监听合约实时强平流 (支撑清算Heatmap) ──
-    async def watchLiquidations(self, symbols: list[str]) -> list[dict]:
+    async def watchLiquidations(self, symbols: list[str]) -> list[dict] | None:
         symbolMap: dict[str, str] = {}
         unifiedList: list[str] = []
         for sym in symbols:
@@ -286,7 +287,10 @@ class binance(baseExchange):
         if not unifiedList or not hasattr(self._klineUm, 'watch_liquidations_for_symbols'):
             await asyncio.sleep(5.0)
             return []
-        liqs = await self._klineUm.watch_liquidations_for_symbols(unifiedList)
+        liqs = await self._wsCall(
+            self._klineUm.watch_liquidations_for_symbols(unifiedList), '强平WS')
+        if liqs is None:
+            return None
         results = []
         for item in (liqs or []):
             origSym = symbolMap.get(item.get('symbol'))

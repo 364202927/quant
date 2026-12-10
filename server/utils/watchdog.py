@@ -32,8 +32,8 @@ class watchdog(extInterface):
                 self._blocks += 1
                 warn(f"[watchdog] 事件循环阻塞 {lag:.2f}s (阈值 {self._threshold}s),"
                      f"排查同步IO/CPU密集调用")
-            if self._heartbeat <= 0 or loop.time() - lastBeat < self._heartbeat:
-                continue
-            lastBeat = loop.time()
-            log(f"[watchdog] 心跳 运行{(time.time() - self._startedAt) / 3600:.2f}h "
-                f"阻塞告警={self._blocks}次 本拍滞后={lag * 1000:.0f}ms")
+            # if self._heartbeat <= 0 or loop.time() - lastBeat < self._heartbeat:
+            #     continue
+            # lastBeat = loop.time()
+            # log(f"[watchdog] 心跳 运行{(time.time() - self._startedAt) / 3600:.2f}h "
+            #     f"阻塞告警={self._blocks}次 本拍滞后={lag * 1000:.0f}ms")

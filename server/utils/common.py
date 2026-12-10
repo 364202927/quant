@@ -1,4 +1,5 @@
 import pickle, json, os, requests, inspect, asyncio, gzip, webbrowser, sys, math, traceback,uuid
+import ccxt
 from importlib import import_module
 from functools import partial
 from pydispatch import dispatcher
@@ -13,7 +14,7 @@ import numpy as np
 kMonitorEnable = True
 kMonitorSlowSec = 5.0
 kQueueMinSec = 60  # >=该秒数的周期走排队通道(大周期先触发并等其完成)
-isTry = False #全局tryCatch,方便使用捕抓崩溃
+isTry = True #全局tryCatch开关: 只吞可恢复的网络异常, 其余照抛
 
 def publicIp():
     response = requests.get('https://api.ipify.org?format=json')
@@ -141,14 +142,32 @@ def trySwitchFn(diceFn, key, **kwargs):
 def switchV(dice, key1, key2):
     return dice.get(key1) or dice.get(key2)
 
+def _warnNetErr(exception: Exception) -> None:
+    "网络异常统一告警: 带调用方文件:行, 否则36个调用点分不清是哪条链路断的"
+    from server.utils.logger import warn
+    frame = sys._getframe(2)
+    where = f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno}"
+    warn(f"[{where}] {type(exception).__name__}: {exception}")
+
+# 读路径: 成功返数据, 网络异常返None(调用方按"无数据"处理, 已有判空)
 def tryCatch(fn):
     if not isTry:
         return fn()
     try:
         return fn()
-    except Exception as e:
-        # err("错误:", e)
-        print("~错误~",e)
+    except ccxt.NetworkError as exception:
+        _warnNetErr(exception)
+        return None
+
+# 写路径: (True, 结果) / (False, 异常). 网络超时实际可能已成交, 调用方必须区分"失败"与"结果未知"
+def tryCall(fn):
+    if not isTry:
+        return True, fn()
+    try:
+        return True, fn()
+    except ccxt.NetworkError as exception:
+        _warnNetErr(exception)
+        return False, exception
 
 def timeFrame2Float(timeframe):
     return float(timeframe[:-1]) * eTimeTs[timeframe[-1]]

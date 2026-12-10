@@ -110,13 +110,15 @@ class hyperliquid(baseExchange):
                      'params': {'reduceOnly': (o['side'], o.get('posSide')) in ((kSell, kLong), (kBuy, kShort)),
                                 'timeInForce': kTimeInForce.get(o.get('timeInForce', 'GTC'), 'Gtc')}}
                     for o in orders]
-        return tryCatch(lambda: self._ccxt.create_orders(requests))
+        ok, rt = tryCall(lambda: self._ccxt.create_orders(requests))
+        return rt if ok else None
 
     # ── K线 ──
     def _marketKline(self, symbol: str, beginTime: int | None, endTime: int | None = None,
                      timeframe: str = '5m', limit: int = 0) -> pd.DataFrame | None:
         params = {'until': endTime} if endTime is not None else {}
-        data = self._ccxt.fetch_ohlcv(self._unified(symbol), timeframe, beginTime, limit or self._maxLimit, params)
+        data = tryCatch(lambda: self._ccxt.fetch_ohlcv(
+            self._unified(symbol), timeframe, beginTime, limit or self._maxLimit, params))
         if not data:
             return None
         kline = pdData()
