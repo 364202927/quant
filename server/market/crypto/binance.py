@@ -2,7 +2,7 @@ import json
 import time
 from server.market.baseExchange import *
 from server.market import kPm, kFullKlineHead, kStopMarket
-from server.utils import log, err, generateId, binanceTimestamp
+from server.utils import log, err, warn, generateId, binanceTimestamp
 
 kMaxLimit = 1000    # 现货最大 K 线
 kfMaxLimit = 1500   # 合约最大 K 线
@@ -230,7 +230,15 @@ class binance(baseExchange):
             if params.get('startTime', 0) >= endTime:
                 return None
 
-        rawOi = tryCatch(lambda: self._ccxt.fapiDataGetOpenInterestHist(params=params))
+        try:
+            rawOi = tryCatch(lambda: self._ccxt.fapiDataGetOpenInterestHist(params=params))
+        except ccxt.ExchangeError as exception:
+            message = str(exception)
+            # 该端点过载时返回503+code=000004, ccxt按body里的code误判成不可重试错误, 这里按网络类降级
+            if '000004' not in message and 'Service load is too heavy' not in message:
+                raise
+            warn(f"[binance] OI接口过载, 本轮跳过 {symbol}: {exception}")
+            return None
         if not rawOi:
             return None
         rows = [[int(item['timestamp']), float(item['sumOpenInterest']), float(item['sumOpenInterestValue'])]

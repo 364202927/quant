@@ -17,7 +17,8 @@ from server.utils import (
 kWsKlineTimeframe = '1m'
 kLatestPriceMaxAgeSec = 5.0
 kWsKlineTimeout = 90.0      # 1m K线推送远快于此, 超时视为连接僵死(兜住永不返回的 await)
-kLiqWatchTimeout = 600.0    # 强平流按事件推送, 静默属正常, 这里只兜底"永不返回"的僵死
+kLiqWatchTimeout = 120.0    # 强平流按事件推送, 静默属正常, 这里只兜底"永不返回"的僵死
+kLiqRebuildWarnSec = 600.0  # 静默重建订阅的日志限频: 同一交易所最多每10min一条
 kPriceStaleWarnSec = 120.0  # 1m WS 超过该秒数无新价 => _latestPrice 失效, 策略会静默空转
 
 kFileType = '.parquet'
@@ -27,6 +28,7 @@ kCheckOrderTime = '5s'
 kKlineTimeframe = '5m'
 kSaveTimeframe = '1h'
 kHeatTimeframe = '1m'
+kFundingBackfillDays = 30   # 资金费率每轮最多向前回补的天数: 单页可容1000条(8h结算≈333天), 30天仍是1页但能限住阻塞时长
 kDepthLevels = 1000
 kDepthStepRatio = 5
 kColdStartOfBars = 1500
@@ -140,6 +142,7 @@ class storageSubscribe:
                 args[1], args[2], args[3], args[4] if len(args) > 4 else 0
             ),
             eMarketId['gcLatestPrice']: lambda: self._latestPrice(args[1], args[2]),
+            eMarketId['gcRefresh']: lambda: self._refreshData(args[1], args[2]),
         }, key=id)
 
     def _handleTimeEvt(self, id: Any, args: tuple) -> Any:
@@ -292,6 +295,7 @@ class storageSubscribe:
     async def _watchLiqLoop(self, canonical: str, exchange: baseExchange, symbols: list[str]) -> None:
         name = f"强平WS {canonical}"
         delay = 5.0
+        rebuilds, lastWarn = 0, 0.0
         while True:
             liqs = None
             stalled = False
@@ -301,9 +305,13 @@ class storageSubscribe:
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:
-                # 强平流静默不等于故障, 因此不打恢复日志, 只说明这次等待被重建
+                # 强平流静默不等于故障; 无强平的项目会每2min命中一次, 这里限频只留一条可观测线索
                 stalled = True
-                warn(f"[subscribe] {name} {kLiqWatchTimeout / 60:.0f}min 无强平推送, 重建订阅")
+                rebuilds += 1
+                if time.time() - lastWarn >= kLiqRebuildWarnSec:
+                    lastWarn = time.time()
+                    # warn(f"[subscribe] {name} {kLiqWatchTimeout / 60:.0f}min 无强平推送, 重建订阅"
+                    #      f"(累计 {rebuilds} 次)")
             except Exception as exception:
                 warn(f"[subscribe] {name} 异常: {exception}")
             if liqs is None:
@@ -376,7 +384,9 @@ class storageSubscribe:
         baseFile = f"{canonical}_{symbol}"
         cache: pdData | None = slot.get('kLine')
         if cache is None:
-            cache = await asyncio.to_thread(pdData, head=kKlineHead, read=baseFile)
+            # 5m 基准库必须读全部年份, 否则 1D/1W 只能重采样到最近一年, 2024 的 50k 位会丢失
+            cache = await asyncio.to_thread(pdData, head=kKlineHead)
+            await asyncio.to_thread(cache.readFile, baseFile, True)
             slot['kLine'] = cache
 
         needInc = not cache.empty()
@@ -468,13 +478,19 @@ class storageSubscribe:
             return
         lastRow = closedFrame.iloc[-1]
         beginTime = lastRow['candle_begin_time']
-        funding = await threadCall(exchange, exchange.fundingHistory, symbol,
-                                      [beginTime - pd.Timedelta(hours=8), 'now'])
+        # 资金费率从最后一个已结算点续传: 全量抓取失败留下的尾部空洞会随之后每轮向前补齐, 每轮最多 kFundingBackfillDays
+        kLineRaw = slot['kLine'].raw()
+        lastSettle = kLineRaw['funding_bps'].last_valid_index() if 'funding_bps' in kLineRaw.columns else None
+        fundingStart = (kLineRaw.at[lastSettle, 'candle_begin_time'] if lastSettle is not None
+                        else kLineRaw['candle_begin_time'].iloc[0]) - pd.Timedelta(hours=8)
+        fundingEnd = min(fundingStart + pd.Timedelta(days=kFundingBackfillDays),
+                         pd.Timestamp.now(tz='UTC').tz_localize(None))
+        funding = await threadCall(exchange, exchange.fundingHistory, symbol, [fundingStart, fundingEnd])
         klineFrame = closedFrame[list(kKlineHead)]
         if funding is not None and not funding.empty:
             klineFrame = pd.merge(klineFrame, funding, on='candle_begin_time', how='left')
         slot['kLine'].pfConcat(klineFrame)
-        self._applyFunding(slot['kLine'], funding, beginTime - pd.Timedelta(hours=8))
+        self._applyFunding(slot['kLine'], funding, fundingStart)
 
         if not slot['enableOf']:
             return
@@ -588,6 +604,22 @@ class storageSubscribe:
                 if frame is not None:
                     cache.pfConcat(frame)
         return pdData(head=kFullKlineHead, data=cache.raw(), style='copy')
+
+    async def _refreshData(self, exName: str, symbol: str) -> bool:
+        '策略读 5m/1h 前的显式刷新: 只拉该交易对, 避免同批次里策略先于定时刷新读到旧缓存'
+        canonical, exchange = self._canonicalExchange(exName)
+        slot = self._buffer.get(canonical, {}).get(symbol)
+        if slot is None:
+            return False
+        if not slot['ready'].is_set() or (slot['enableOf'] and not slot['ofReady'].is_set()):
+            self._scheduleRefresh(canonical, exchange, symbol, initial=True)
+            return False
+        try:
+            await self._updateExchange(canonical, {symbol: slot})
+        except Exception as exception:
+            warn(f"[subscribe] 刷新失败 {canonical}/{symbol}: {exception}")
+            return False
+        return True
 
     def _latestPrice(self, exName: str, symbol: str) -> float | None:
         canonical, _ = self._canonicalExchange(exName)

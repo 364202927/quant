@@ -9,6 +9,7 @@ from server.utils import switch, switchFn, tryCatch, tryCall, slit, str2ms, pdDa
 
 kSymbol = 'coinInfo'
 kWsConnectTimeout = 30
+kFundingRetry = 2   # 资金费率分页遇到网络异常的重试次数(短退避); 执行线程只有1个, 不能无限重试
 
 
 def _backoff(start: float = 5.0, factor: float = 1.5, cap: float = 60.0):
@@ -228,8 +229,18 @@ class baseExchange:
         pageLimit = limit or 1000
         rows: list[dict] = []
         cursor = beginMs
+        retries = kFundingRetry
         while True:
-            page = self._ccxt.fetch_funding_rate_history(symbolInfo['symbol'], cursor, pageLimit)
+            try:
+                page = self._ccxt.fetch_funding_rate_history(symbolInfo['symbol'], cursor, pageLimit)
+            except ccxt.NetworkError as exception:
+                if retries <= 0:
+                    warn(f"[fundingHistory] {symbol} 网络异常, 放弃本轮, 返回已取 {len(rows)} 条: {exception}")
+                    break
+                retries -= 1
+                time.sleep(1.0)
+                continue
+            retries = kFundingRetry
             if not page:
                 break
             rows.extend(page)

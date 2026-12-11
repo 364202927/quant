@@ -7,6 +7,7 @@ class kLine(baseIndicators):
 
     def init(self):
         self._exName = None
+        self._localCache: dict[tuple[str, str, bool], tuple[object, pdData]] = {}
 
     def delimit(self, exName: str, symbols: list[str], enableOf: bool = False):
         self._exName = exName
@@ -61,12 +62,55 @@ class kLine(baseIndicators):
             self._pd = candles
         return candles
 
+    async def refresh(self, symbol: str) -> None:
+        '读 5m/1h 前显式刷新存储缓存, 保证策略拿到刚收盘的那根'
+        req = evtReturn(kEvt_Market, 'storageSubscribe', eMarketId['gcRefresh'], self._exName, symbol)
+        if req is not None:
+            await req
+
+    async def getLocal(self, symbol: str, timeFrame: str = '1D', days: int = 0,
+                      withFlow: bool = False) -> pdData:
+        """只用本地 5m 基准缓存重采样(不访问交易所), 按 (symbol,timeFrame,withFlow) 缓存;
+        未收盘的 5m 先丢掉, 所以 1D/1W 拿到的是上一根已收盘 bar, 不会出现半根日线。
+        withFlow=False 只取 OHLCV(POI 用), 避免把盘口 JSON 在 1W/1D 桶里合并拖慢首算"""
+        base = (await self.getOrderFlow(symbol, timeFrame='5m') if withFlow
+                else await self._request(eMarketId['gcKline'], self._exName, symbol))
+        if base.empty():
+            return base
+        raw = base.raw()
+        drop = [c for c in ('ob_bids', 'ob_asks', 'liq_long_vol', 'liq_short_vol') if c in raw.columns]
+        if drop:
+            raw = raw.drop(columns=drop)
+        lastTime = pd.Timestamp(raw['candle_begin_time'].iloc[-1])
+        now = pd.Timestamp.now(tz='UTC').tz_localize(None)
+        if lastTime + pd.Timedelta(minutes=5) > now:
+            raw = raw.iloc[:-1]
+        if raw.empty:
+            return pdData(head=base.raw().columns.tolist())
+        lastTime = raw['candle_begin_time'].iloc[-1]
+        key = (symbol, timeFrame, withFlow)
+        cached = self._localCache.get(key)
+        if cached is None or cached[0] != lastTime:
+            sampled = pdData(data=raw, style='copy').resample(timeFrame, offsetUtc=False, utcLocal=False)
+            cached = (lastTime, pdData(data=sampled, style='copy'))
+            self._localCache[key] = cached
+        frame = cached[1]
+        if days > 0 and not frame.empty():
+            data = frame.raw()
+            cutoff = data['candle_begin_time'].iloc[-1] - pd.Timedelta(days=days)
+            frame = pdData(data=data[data['candle_begin_time'] >= cutoff].reset_index(drop=True), style='copy')
+        return frame
+
     async def getOrderFlow(self, symbol: str, seTime: list | None = None, timeFrame: str = '5m', utcLocal: bool = True) -> pdData:
         """获取5m K线并左连接OrderFlow(taker_buy_vol/oi等), 再按需重采样"""
         candles: pdData = await self._request(eMarketId['gcKline'], self._exName, symbol)
         ofData: pdData = await self._request(eMarketId['gcOrderFlow'], self._exName, symbol)
         candles.pfMerge([candles, ofData], key='left')
         if seTime or timeFrame != '5m':
+            raw = candles.raw()
+            drop = [c for c in ('ob_bids', 'ob_asks', 'liq_long_vol', 'liq_short_vol') if c in raw.columns]
+            if drop:
+                candles = pdData(data=raw.drop(columns=drop), style='copy')
             sampled = candles.resample(timeFrame, seTime, offsetUtc=False, utcLocal=utcLocal)
             candles = pdData(data=sampled, style='copy')
         return candles

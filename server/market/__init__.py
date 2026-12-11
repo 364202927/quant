@@ -65,6 +65,7 @@ eMarketId = {
     'gcRawKline':     1310,     # 按需透传拉取原始K线(不落盘, 供1m等临时周期使用)
     'gcHistory':      1311,     # 获取长周期历史K线(a/b/c加载并纳入统一落盘)
     'gcLatestPrice':  1312,     # 获取最新成交价
+    'gcRefresh':      1317,     # 策略读取前强制刷新该交易对5m缓存
     'gcPremiumIndex': 1313,     # 获取实时预测资金费率与标记价格
     'gMarketKline': 1314,  # 直连 marketMgr 拉取临时 1m K 线
     'gStopOrders': 1315,   # 直连 marketMgr 查询活动条件止损单

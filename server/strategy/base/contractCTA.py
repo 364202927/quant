@@ -90,8 +90,9 @@ class contractCTA(baseCTA):
     def equity(self) -> float:
         '账户净值, 回测子类覆盖成模拟资金'
         snapshot = evtReturn(kEvt_Market, 'storageCenter', eMarketId['gBalance']) or {}
-        for accounts in snapshot.values():
-            pm = (accounts.get(self._exName) or {}).get(kPm) or {}
+        # 快照结构: {交易所id: {账户名: 余额}}; _exName 是交易所 id, 不能拿它去匹配账户名
+        for acc in (snapshot.get(self._exName) or {}).values():
+            pm = acc.get(kPm) or {}
             if pm.get('equity'):
                 return float(pm['equity'])
         return 0.0

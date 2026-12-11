@@ -39,8 +39,9 @@ class circuitBreaker:
     def _sample(self) -> None:
         self._expire()
         snapshot = evtReturn(kEvt_Market, 'storageCenter', eMarketId['gBalance']) or {}
-        for accounts in snapshot.values():
-            for exName, acc in accounts.items():
+        # 外层 key 才是交易所 id, 与 contractCTA.riskGate 的 _exName 对齐; 内层是账户名
+        for exName, accounts in snapshot.items():
+            for acc in accounts.values():
                 pm = acc.get(kPm) or {}
                 equity = float(pm.get('equity') or 0)
                 if equity <= 0:
