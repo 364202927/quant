@@ -1,4 +1,5 @@
 from fastapi import FastAPI
+import asyncio
 import inspect
 import uvicorn
 from server.utils.fileConfig import g_config
@@ -64,4 +65,12 @@ class web(extInterface):
         web_config = g_config.external("web")
         config = uvicorn.Config(self._app, host=web_config.get("host"), port=int(web_config.get("port")), log_level="error")
         self._server = _webServer(config)
-        await self._server.serve()
+        serveTask = asyncio.create_task(self._server.serve())
+        try:
+            await asyncio.shield(serveTask)
+        except asyncio.CancelledError:
+            # launcher停机时cancel本任务;直接中断会让uvicorn的lifespan协议抛CancelledError并打印堆栈,
+            # 这里转为通知uvicorn自行停机,等它真正结束后再把取消向上抛
+            self._server.should_exit = True
+            await serveTask
+            raise

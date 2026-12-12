@@ -3,20 +3,20 @@ from typing import TYPE_CHECKING
 import time
 import pandas as pd
 from server.indicators.baseIndicators import lastValue, toFrame
+from server.indicators.trend.poi import PoiZone
 from server.market import eMarketId, kLong, kShort
 from server.strategy.base.contractCTA import contractCTA, orderPlan
 from server.strategy.base.testTrade import testTrade
 from server.strategy.mantis.confidence import Flow, calcScore, flowOk, kMinScore, macroAlign, makeFlow
-from server.strategy.mantis.models import HoldingPos, Playbook, TpTarget, Trigger, kPlanIds
+from server.strategy.mantis.models import HoldingPos, Playbook, TpTarget, Trigger
+from server.strategy.mantis.report import closeText, openText, planText, triggerText, zoneText
 from server.utils import evtReturn, kEvt_Market, log, spot, swapU, warn
 from server.utils.science import kRoundTripRate
 
-if TYPE_CHECKING:  # 类型标注: POI 区间来自 trend.poi, 快照来自 poiSentinel
-    from server.indicators.trend.poi import PoiZone
+if TYPE_CHECKING:  # 类型标注: 快照来自 poiSentinel
     from server.strategy.monitor.poiSentinel import PoiSnapshot
 
 kRiskMult = {1: 1.2, 0: 1.0, -1: 0.5}   # 宏观一致度 => 风险倍数
-kCooldownSec = 45 * 60                   # 反包全平后同区间冷却时长
 kDropSec = 90 * 60                      # 消费/突破/低分丢弃的同区间冷却, 到期后价格回来可重新观察
 
 
@@ -27,12 +27,10 @@ def _sameZone(low: float, high: float, poi: PoiZone) -> bool:
 
 
 class main(contractCTA, testTrade):
-    """Mantis V1.6: 剧本编译 + 盘整钝化 + 三态执行机(IDLE/READY/HOLDING)
+    """Mantis V2: 水平位 -> 交易计划(方向/止损/下个POI止盈) -> 1m触发 -> 大胆持仓
 
-    POI 全部来自 poiSentinel 快照(注册顺序 poiSentinel → main), 本类只做剧本/触发/持仓, 不修改 POI。
-    剧本只在 IDLE 且(新快照/新 1h 资金流)时重编: 价格还在接近带内(READY)或持仓中不更新, 走出来(回到 IDLE)才更新;
-    价格穿过 POI 远端并走出接近带 => 该位被突破, 本地丢弃, 直到新快照到达。
-    继承 testTrade 做模拟下单: 接口与 realTrade 一致, 成交直接进 testTrade 订单记录。
+    剧本只取"现价最近的支撑/阻力": 每个位给两张计划(位内反转 + 穿越回踩), 方向由位的角色决定,
+    止损放位外侧, 止盈是交易方向上的下一个位。持仓只认结构止损/TP/极端事件, 不再 1.5R 归零。
     """
 
     EX_NAME = 'binance'
@@ -43,12 +41,13 @@ class main(contractCTA, testTrade):
     MIN_SCORE = kMinScore
     LOW_CONF_WAIT = 15 * 60        # 低分反复触碰的等待上限, 到期丢弃该位
     READY_TIMEOUT = 35 * 60        # 到价后一直无任何信号 => 本轮钝化(不丢位)
+    FUNDING_HOT, FUNDING_COLD = 0.95, 0.05   # 资金费率分位极端: 反向持仓离场
 
     async def load(self) -> None:
         self.perpSym = swapU(self.BASE_COIN)
         self.spotSym = spot(self.BASE_COIN)
         self.settingContract(self.EX_NAME, self.perpSym)
-        # 1h 资金流+剧本 / 5m 基础指标 / 1m 触发 / 15s 巡检 / 5s 级联 / 1s 盯盘
+        # 1h 资金流+剧本 / 5m 基础指标 / 1m 触发 / 15s 特殊离场 / 5s 级联 / 1s 盯盘
         self.regTime('1h', '5m', '1m', '15s', '5s', '1s')
         self.regIndicators({
             'kLine': 'other.kLine',
@@ -67,20 +66,18 @@ class main(contractCTA, testTrade):
         self.state = 'IDLE'  # IDLE(巡航) / READY(到价待触发) / HOLDING(持仓)
         self.snap: PoiSnapshot | None = None
         self.flow1h: Flow | None = None
+        self.pois: list[PoiZone] = []      # 本地位表: 新快照时重置, 盘中破位只追加不删除
         self.playbooks: list[Playbook] = []
-        self.dirty = False              # 有新快照/新资金流待编译
-        self.compiledRev = 0            # 已编译的快照 revision
-        self.compiledPrice = 0.0        # 上次编译时的价格, 价格跑远要重算 TP/止损
-        self.pendingSnap: PoiSnapshot | None = None   # READY/HOLDING 期间暂不应用的快照
+        self.dirty = False
+        self.compiledPrice = 0.0
+        self.pendingSnap: PoiSnapshot | None = None
         self.activePoiKey = ''
-        self.readyFrom = ''             # READY 时价格在 POI 的哪一侧: above(跌破为突破) / below(涨破为突破)
+        self.readyFrom = ''
         self.readySince = 0.0
         self.lowConfSince = 0.0
         self.holding: HoldingPos | None = None
 
-        self.exhaustedPois: set[str] = set()                        # 本轮钝化, 下次编译清空
-        self.droppedPois: list[tuple[float, float, float]] = []     # (low, high, 丢弃时刻) 被消费/突破/低分失效
-        self.zoneCooldown: list[tuple[float, float, float]] = []    # (low, high, 解禁时刻) 反包全平后的同区间冷却
+        self.droppedPois: list[tuple[float, float, float]] = []     # (low, high, 丢弃时刻)
         self.cascadeSide = ''
         self.cascadeUntil = 0.0
 
@@ -89,8 +86,6 @@ class main(contractCTA, testTrade):
         self.move3m = 0.0
         self.df5m = pd.DataFrame()
         self.last1mTs = None
-        self.new1hFlag = False
-        self.lastMacroFlowOk = True
         await self.update_1h('load', '1h')
 
     # ── 快照同步与剧本编译 ──
@@ -103,24 +98,29 @@ class main(contractCTA, testTrade):
             self.snap, self.dirty = None, True
             return
         if self.snap is not None and snap.revision == self.snap.revision:
-            self.snap = snap          # 只更新 funding 等附属字段, 不重编
+            self.snap = snap
             return
         if self.state != 'IDLE':
             self.pendingSnap = snap
+            self.snap = snap   # 宏观/资金费等附属字段要最新, 持仓离场判断用
             if self.state == 'READY' and self.activePoiKey:
                 old = next((p.poi for p in self.playbooks if p.poi.key == self.activePoiKey), None)
-                new = next((z for z in snap.activePois if z.key == self.activePoiKey), None)
-                if old is None or new is None or new != old:
+                new = next((z for z in (*snap.supports, *snap.resistances) if z.key == self.activePoiKey), None)
+                if old is None or new is None or (new.low, new.high) != (old.low, old.high):
                     log(f"[mantis] READY 位已被新快照移除/改价: {self.activePoiKey}")
                     self._toIdle()
             return
         self._applySnapshot(snap)
 
     def _applySnapshot(self, snap: PoiSnapshot) -> None:
-        'IDLE 时应用新快照: 标记待编译(丢弃位由 kDropSec 时间冷却, 不再被快照清掉)'
+        'IDLE 时应用新快照: 重置本地位表(盘中追加的位到此为止), 标记待编译'
         self.snap, self.pendingSnap, self.dirty = snap, None, True
-        log(f"[mantis] 新快照 rev{snap.revision} POI={len(snap.activePois)} "
-            f"macro={snap.macroState} trend4h={snap.trend4h}")
+        self.pois = [*snap.supports, *snap.resistances]
+        zones = ' | '.join(f"{z.side}[{z.tf}]{'翻' if z.side != ('S' if z.kind == 'L' else 'R') else ''}"
+                          f"{z.low:.1f}~{z.high:.1f}({z.touches}{'新' if z.state == 'fresh' else '破'})"
+                          for z in (*snap.resistances[:2], *snap.supports[:2]))
+        log(f"[mantis] 新快照 rev{snap.revision} price={snap.price:.1f} macro={snap.macroState} "
+            f"trend4h={snap.trend4h} 资金费率={snap.fundingPct:.2f} POI: {zones or '无'}")
 
     def _tryCompile(self) -> None:
         '待编译且 IDLE 才编译: READY/HOLDING 期间(价格没走出来)不更新剧本; 无价格时顺延'
@@ -128,18 +128,16 @@ class main(contractCTA, testTrade):
         if not self.dirty or self.state != 'IDLE' or price is None:
             return
         self.dirty = False
-        snap, flow = self.snap, self.flow1h
-        if snap is None or flow is None:
+        snap = self.snap
+        if snap is None:
             self.playbooks = []
             return
-        if snap.revision != self.compiledRev:
-            self.compiledRev = snap.revision
-        self.exhaustedPois.clear()
-        pois = tuple(p for p in snap.activePois if not self._isDropped(p))
-        self.playbooks = self._buildPlaybooks(snap, pois, flow, price)
+        self.playbooks = self._buildPlaybooks(snap, price)
         self.compiledPrice = price
-        log(f"[mantis 编译] 剧本={[(f'{p.planId}[{p.poi.tf}]', round(p.poi.mid, 1)) for p in self.playbooks]} "
-            f"macro={snap.macroState} trend4h={snap.trend4h} atr1h={self.atr1h:.2f} price={price:.2f}")
+        log(f"[剧本] price={price:.1f} ATR1h={self.atr1h:.0f} macro={snap.macroState} trend4h={snap.trend4h} "
+            f"资金费率={snap.fundingPct:.2f} 计划={len(self.playbooks)}")
+        for plan in self.playbooks:
+            log(f"  {planText(plan, price)}")
 
     def _isDropped(self, poi: PoiZone) -> bool:
         '该价格区间是否仍在丢弃冷却期(到期清理, 价格回来后允许重新观察)'
@@ -147,70 +145,83 @@ class main(contractCTA, testTrade):
         self.droppedPois = [d for d in self.droppedPois if now - d[2] < kDropSec]
         return any(_sameZone(low, high, poi) for low, high, _ in self.droppedPois)
 
-    def _inCooldown(self, poi: PoiZone) -> bool:
-        '该价格区间是否还在冷却期(顺带清理过期项)'
-        now = time.time()
-        self.zoneCooldown = [c for c in self.zoneCooldown if c[2] > now]
-        return any(_sameZone(low, high, poi) for low, high, _ in self.zoneCooldown)
+    def _buildPlaybooks(self, snap: PoiSnapshot, price: float) -> list[Playbook]:
+        '只给本地位表里最近的支撑/阻力各生成 2 张计划: 位内反转 + 穿越回踩'
+        levels = [z for z in self.pois if not self._isDropped(z)]
+        supports = sorted((z for z in levels if z.side == 'S' and z.low <= price),
+                          key=lambda z: max(0.0, price - z.high))
+        resistances = sorted((z for z in levels if z.side == 'R' and z.high >= price),
+                             key=lambda z: max(0.0, z.low - price))
+        plans = []
+        if supports:
+            plans += self._plansAt(supports[0], 'S', supports, resistances, snap)
+        if resistances:
+            plans += self._plansAt(resistances[0], 'R', supports, resistances, snap)
+        return [plan for plan in plans if plan]
 
-    def _buildPlaybooks(self, snap: PoiSnapshot, pois: tuple[PoiZone, ...], flow: Flow, price: float) -> list[Playbook]:
-        '只给现价附近/覆盖的 POI 生成剧本: 4 个方向候选都保留, 由 1m 触发时再用 flow/score 决定'
-        if not pois or price <= 0:
-            return []
-        # 观察带: 2×ATR4h, 比 READY 的 0.5×ATR1h 宽; 超出这个距离的 POI 不生成剧本
-        watch = max(self.atr1h * 0.5, snap.atr4h * 2.0)
-        near = [p for p in pois if p.coreLow - watch <= price <= p.coreHigh + watch]
-        if not near:
-            return []
+    def _plansAt(self, zone: PoiZone, role: str, supports: list[PoiZone],
+                 resistances: list[PoiZone], snap: PoiSnapshot) -> list[Playbook]:
+        '位内反转止损在位外; 穿越回踩止损在位的另一侧; 止盈是从位出发的多阶段阶梯'
+        buffer = 0.3 * zone.atr
+        if role == 'S':
+            return [
+                self._plan('LONG_AT_S1', kLong, 'REVERSAL', zone, zone.mid, zone.low - buffer,
+                           self._stages(kLong, zone.mid, resistances, snap), snap),
+                self._plan('SHORT_BREAK_S1', kShort, 'BREAK', zone, zone.low, zone.low + buffer,
+                           self._stages(kShort, zone.low, supports[1:], snap), snap)]
+        return [
+            self._plan('SHORT_AT_R1', kShort, 'REVERSAL', zone, zone.mid, zone.high + buffer,
+                       self._stages(kShort, zone.mid, supports, snap), snap),
+            self._plan('LONG_BREAK_R1', kLong, 'BREAK', zone, zone.high, zone.high - buffer,
+                       self._stages(kLong, zone.high, resistances[1:], snap), snap)]
 
-        # 每周期最近位都生成各自的 2 方向, 不再只取全局 S1/R1; 1s 负责选哪个位进入 READY
-        plays: list[Playbook] = []
-        for poi in near:
-            if poi.coreHigh < price:
-                directions = ((kLong, 'REVERSAL'), (kShort, 'BREAK'))
-            elif poi.coreLow > price:
-                directions = ((kShort, 'REVERSAL'), (kLong, 'BREAK'))
-            else:
-                directions = ((kLong, 'REVERSAL'), (kShort, 'BREAK')) if price >= poi.mid \
-                    else ((kShort, 'REVERSAL'), (kLong, 'BREAK'))
-            for side, mode in directions:
-                riskMult = self._macroGate(side, mode, snap)
-                if not riskMult:
-                    continue
-                tp1, tp2 = self._targets(side, poi, pois, snap, price)
-                plays.append(Playbook(kPlanIds[(side, mode)], side, mode, poi, tp1, tp2, riskMult, snap.macroState))
+    def _plan(self, planId: str, side: str, mode: str, zone: PoiZone, entry: float,
+              stop: float, stages: tuple[TpTarget, ...], snap: PoiSnapshot) -> Playbook | None:
+        '方向/止损/首段止盈必须同向, 否则这张计划不成立(不让风控去兜底)'
+        if side == kLong and not (stop < entry < stages[0].price):
+            return None
+        if side == kShort and not (stages[0].price < entry < stop):
+            return None
+        riskMult = self._macroGate(side, mode, snap)
+        if not riskMult:
+            return None
+        return Playbook(planId, side, mode, zone, entry, stop, stages, riskMult, snap.macroState)
 
-        # 同一 POI 上多空两个方向同时成立, 且 CVD 与 OI 背离(平仓驱动) => 整组撤销
-        if not (abs(flow.pImb) > 0.10 and flow.dOi < -0.005):
-            return plays
-        sides: dict[str, set[str]] = {}
-        for p in plays:
-            sides.setdefault(p.poi.key, set()).add(p.side)
-        kept = [p for p in plays if len(sides[p.poi.key]) < 2]
-        if len(kept) < len(plays):
-            log(f"[mantis] 双向成立且量价背离, 撤销 {[p.planId for p in plays if p not in kept]}")
-        return kept
-
-    def _targets(self, side: str, base: PoiZone, pois: tuple[PoiZone, ...],snap: PoiSnapshot, price: float) -> tuple[TpTarget, TpTarget]:
-        '止盈候选: 现价与 POI 之外的前方位(结构 POI 边界 ∪ Fib 双向扩展 ∪ VP 三线), 不足按 ATR4H 外推'
+    def _stages(self, side: str, entry: float, levels: list[PoiZone], snap: PoiSnapshot) -> tuple[TpTarget, ...]:
+        '第一段必须是下一个 POI; 之后用 下一个POI / VP / Fib 由近到远铺开, 最多 3 段'
         isLong = side == kLong
-        refHigh, refLow = max(base.high, price), min(base.low, price)
-        targets = tuple(p for p in (*pois, *snap.contextPois) if p.state != 'expired')
-        rows = [(edge, mid, 'POI') for edge, mid in self.poi.beyond(targets, isLong, refLow, refHigh)]
-        extras = (*snap.fibUp, *snap.fibDown, snap.vpPoc, snap.vpVah, snap.vpVal)
-        rows += [(f, 0.0, 'EXT') for f in extras if (f > refHigh if isLong else 0 < f < refLow)]
-        rows.sort(key=lambda r: r[0], reverse=not isLong)
-        sign = 1.0 if isLong else -1.0
-        if not rows:
-            edge = refHigh if isLong else refLow
-            return (TpTarget(edge + sign * snap.atr4h * 2.5, 0.0, 'ATR'),
-                    TpTarget(edge + sign * snap.atr4h * 4.5, 0.0, 'ATR'))
-        tp1 = TpTarget(*rows[0])
-        tp2 = TpTarget(*rows[1]) if len(rows) > 1 else TpTarget(tp1.price + sign * snap.atr4h * 2.0, 0.0, 'ATR')
-        return tp1, tp2
+        levels = [z for z in levels if (z.low > entry if isLong else z.high < entry)]
+        atr = snap.atr4h or entry * 0.01
+        stages = [self._tp(levels, 0, side, snap, entry)]
+        extras = [TpTarget(z.low if isLong else z.high, z.mid, z.tf) for z in levels[1:3]]
+        extras += [TpTarget(value, 0.0, 'VP') for value in (snap.vpVal, snap.vpPoc, snap.vpVah) if value > 0]
+        extras += [TpTarget(value, 0.0, 'FIB') for value in (snap.fibUp if isLong else snap.fibDown) if value > 0]
+        ref = stages[0].price
+        extras = [target for target in extras if (target.price > ref if isLong else target.price < ref)]
+        extras.sort(key=lambda target: abs(target.price - ref))
+        for target in extras:
+            if len(stages) >= 3:
+                break
+            if abs(target.price - stages[-1].price) > 0.15 * atr:
+                stages.append(target)
+        return tuple(stages)
+
+    @staticmethod
+    def _tp(levels: list[PoiZone], index: int, side: str, snap: PoiSnapshot, ref: float) -> TpTarget:
+        '下个 POI: 结构位优先, 没有就用 Fib 外推, 再没有按 ATR 外推(封顶 10%, 不生成负数/离谱目标)'
+        if index < len(levels):
+            zone = levels[index]
+            return TpTarget(zone.high if side == kShort else zone.low, zone.mid, zone.tf)
+        fib = snap.fibDown if side == kShort else snap.fibUp
+        values = [value for value in fib if value > 0 and (value < ref if side == kShort else value > ref)]
+        if values:
+            return TpTarget(max(values) if side == kShort else min(values), 0.0, 'FIB')
+        sign = -1.0 if side == kShort else 1.0
+        step = min((snap.atr4h or ref * 0.01) * 2.5, ref * 0.10)
+        return TpTarget(ref + sign * step, 0.0, 'ATR')
 
     def _macroGate(self, side: str, mode: str, snap: PoiSnapshot) -> float:
-        '风险倍数: 只硬禁极端场景; 震荡不再一票否决 BREAK, 4h 趋势只做 0.9/1.1 小权重'
+        '风险倍数: 只硬禁极端场景; 4h 趋势只做 0.9/1.1 小权重'
         macro, funding = snap.macroState, snap.fundingPct
         blocked = ((macro == 'PRICE_DISCOVERY' and side == kShort and mode == 'REVERSAL')
                    or (mode == 'BREAK' and side == kShort and funding < 0.05)
@@ -226,9 +237,9 @@ class main(contractCTA, testTrade):
             risk *= 0.9
         return risk
 
-    # ── 1h: 资金流 / 前提复核 ──
+    # ── 1h: 资金流 ──
     async def update_1h(self, tabId: str, timeKey: str) -> None:
-        '更新 1h 资金流与持仓前提; 先刷新 5m/1h 数据, 最后只编译一次'
+        '刷新 5m/1h 数据与资金流, 最后只编译一次'
         await self.update_5m(tabId, timeKey, compile=False)   # 先刷新 5m 基准帧, 避免 dOi 少一根
         await self.kLine.refresh(self.spotSym)
         perp1h = await self.kLine.getOrderFlow(self.perpSym, timeFrame='1h')
@@ -239,14 +250,8 @@ class main(contractCTA, testTrade):
         df = toFrame(perp1h.getIndicators(self.atr, self.cvd))
         sDf = toFrame(self.cvd.calculateTa(spot1h))
         self.atr1h = lastValue(df, 'atr')
-        # pImb=永续主动失衡, sImb=现货失衡(现货不反向才算顺势), dOi=持仓量变化(5m 基准帧的 1h 口径)
+        # pImb=永续主动失衡, sImb=现货失衡, dOi=持仓量变化(5m 基准帧的 1h 口径)
         self.flow1h = makeFlow(df, sDf, lastValue(self.df5m, 'delta_oi_1h'))
-        self.dirty = True
-        self.new1hFlag = self.holding is not None
-        pos = self.holding
-        if pos is not None and self.snap is not None:
-            side, mode = pos.plan.side, pos.plan.mode
-            self.lastMacroFlowOk = bool(self._macroGate(side, mode, self.snap)) and flowOk(side, mode, self.flow1h)
         self._tryCompile()
 
     async def update_5m(self, tabId: str, timeKey: str, compile: bool = True) -> None:
@@ -257,7 +262,7 @@ class main(contractCTA, testTrade):
             return
         df = toFrame(perp5m.getIndicators(self.atr))
         self.oi.apply(df)
-        self.df5m = df.tail(200).reset_index(drop=True)   # 1m 只用末行/1h 变化, 不保留全历史
+        self.df5m = df.tail(200).reset_index(drop=True)
         self.atr5m = lastValue(df, 'atr')
         self._syncSnapshot()
         if compile:
@@ -277,9 +282,9 @@ class main(contractCTA, testTrade):
         if now >= self.cascadeUntil:
             self.cascadeSide = ''
 
-    # ── 1m: 位移 / 触发与打分闸门 ──
+    # ── 1m: 触发与打分闸门 ──
     async def update_1m(self, tabId: str, timeKey: str) -> None:
-        '每分钟更新 3m 位移(级联用); 仅 READY 态继续: 亚型匹配 => 级联/流硬门槛 => 打分 => 下单'
+        '每分钟更新 3m 位移(级联用); 仅 READY 态继续: 形态匹配 => 流/分闸门 => 下单'
         perp1m = await self.kLine.getCandles(self.perpSym, timeFrame='1m')
         if perp1m.empty():
             warn('[mantis] 1m K线为空(行情断流?), 跳过本轮')
@@ -308,69 +313,72 @@ class main(contractCTA, testTrade):
             warn('[mantis] 现货 1m 已收盘 K线不足, 跳过本轮')
             return
 
-        # 亚型匹配: 突破用回踩站稳, 反转用扫损收回/未触即转(未触即转只允许防御墙, 磁铁必须走扫损)
-        trigger = None
-        for plan in (p for p in self.playbooks if p.poi.key == self.activePoiKey):
-            rng = (plan.poi.coreLow, plan.poi.coreHigh)
-            if plan.mode == 'BREAK':
-                if self.pa.checkBreakRetest(df1m, self.df5m, rng, self.atr5m, plan.side):
-                    trigger = Trigger(plan, 'BREAK')
-                    break
-                continue
-            swept, extreme = self.pa.checkSweep(df1m, rng, self.atr5m, plan.side)
-            if swept:
-                trigger = Trigger(plan, 'SWEEP', extreme)
-                break
-            if plan.poi.kind == 'DEFENSE_WALL' and self.pa.checkReject(df1m, rng, plan.side):
-                trigger = Trigger(plan, 'REJECT')
-                break
+        trigger = self._trigger(df1m, [p for p in self.playbooks if p.poi.key == self.activePoiKey])
         if trigger is None:
             return
-
         plan = trigger.plan
         if self.cascadeSide and self.cascadeSide != plan.side:
             log(f"[mantis SKIP] {plan.planId} 级联反向 cascade={self.cascadeSide}")
             return
         flow1m = makeFlow(df1m, sDf1m, lastValue(self.df5m, 'delta_oi_5m'))
-        if plan.mode == 'BREAK' and not flowOk(plan.side, 'BREAK', flow1m, pMin=0.15, needOi=False):
-            log(f"[mantis SKIP] {plan.planId} 1m突破流出局 pImb={flow1m.pImb:.2f} sImb={flow1m.sImb:.2f}")
+        if not flowOk(plan.side, plan.mode, flow1m, pMin=0.15, needOi=False):
+            log(f"[mantis SKIP] {plan.planId} 资金流不配合 pImb={flow1m.pImb:.2f} sImb={flow1m.sImb:.2f}")
             return
-
         score, parts = calcScore(trigger, {'perp1m': df1m.iloc[-1], 'spot1m': sDf1m.iloc[-1],
                                            'perp5m': self.df5m.iloc[-1]})
+        log(triggerText(plan, trigger.subtype, df1m.iloc[-1], df1m.iloc[-2], score, parts))
         now = time.time()
         if score < self.MIN_SCORE:
             self.lowConfSince = self.lowConfSince or now
-            log(f"[mantis WEAK] {plan.planId} 亚型={trigger.subtype} 得分={score:.2f} {parts} "
+            log(f"[mantis WEAK] {plan.planId} 得分{score:.2f} < {self.MIN_SCORE:.2f} "
                 f"已等={(now - self.lowConfSince) / 60:.0f}min")
             if now - self.lowConfSince >= self.LOW_CONF_WAIT:
                 self._retirePoi(plan.poi, f'低分 {score:.2f} 反复触碰')
                 self._toIdle()
             return
 
-        # 结构止损: 扫过极值挂极值外侧, 否则挂 POI 边界外侧
-        isLong = plan.side == kLong
-        if trigger.extreme > 0:
-            stopPx = trigger.extreme - 0.3 * self.atr5m if isLong else trigger.extreme + 0.3 * self.atr5m
-        else:
-            stopPx = plan.poi.coreLow - 0.5 * self.atr5m if isLong else plan.poi.coreHigh + 0.5 * self.atr5m
+        stop = self._stopPrice(plan, trigger)
         entry = lastValue(df1m, 'close')
         self._feedPaper(entry)
-        order = self.openByRisk(orderPlan(plan.side, entry, stopPx, plan.tp1.price, plan.riskMult))
+        order = self.openByRisk(orderPlan(plan.side, entry, stop, plan.stages[0].price, plan.riskMult))
         if order is None:
             log(f"[mantis BLOCK] {plan.planId} 风控拦截: {self.blockReason} entry={entry:.2f} "
-                f"stop={stopPx:.2f} tp1={plan.tp1.price:.2f}")
+                f"stop={stop:.2f} tp1={plan.stages[0].price:.2f}")
             return
-        self.holding = HoldingPos(plan, entry, stopPx, order['riskUnit'], now,
-                                  tp1Px=plan.tp1.price, tp2Px=plan.tp2.price)
+        self.holding = HoldingPos(plan, entry, stop, order['riskUnit'], now,
+                                  stages=tuple(target.price for target in plan.stages),
+                                  notional=order['notional'],
+                                  entryMacro=(self.snap.macroState if self.snap else plan.macro),
+                                  entryFunding=(self.snap.fundingPct if self.snap else 0.5),
+                                  entryPImb=(self.flow1h.signed(plan.side).pImb if self.flow1h else 0.0),
+                                  entryDOi=(self.flow1h.dOi if self.flow1h else 0.0))
         self.state = 'HOLDING'
         self.lowConfSince = 0.0
-        self.new1hFlag = False
-        self.lastMacroFlowOk = bool(self._macroGate(plan.side, plan.mode, self.snap)) and flowOk(plan.side, plan.mode, self.flow1h)
-        log(f"[mantis OPEN] {plan.planId} 亚型={trigger.subtype} 得分={score:.2f} {parts} "
-            f"entry={entry:.2f} stop={stopPx:.2f} tp1={plan.tp1.price:.2f} tp2={plan.tp2.price:.2f} "
-            f"rr={order['rr']:.2f} lv={order['lv']} notional={order['notional']:.2f}")
-        self._retirePoi(plan.poi, '已触发消费')   # 剧本已被触发 => 该位消费掉, 避免同位置反复开仓
+        log(openText(plan, entry, stop, order, score))
+        self._retirePoi(plan.poi, '已触发消费')   # 该位消费掉, 避免同位置反复开仓
+
+    def _trigger(self, df1m: pd.DataFrame, plans: list[Playbook]) -> Trigger | None:
+        '形态触发: 反转看扫损收回/未触即转; 突破看 5m 穿越 + 1m 回踩站稳'
+        for plan in plans:
+            rng = (plan.poi.low, plan.poi.high)
+            if plan.mode == 'BREAK':
+                if self.pa.checkBreakRetest(df1m, self.df5m, rng, self.atr5m, plan.side):
+                    return Trigger(plan, 'BREAK')
+                continue
+            swept, extreme = self.pa.checkSweep(df1m, rng, self.atr5m, plan.side)
+            if swept:
+                return Trigger(plan, 'SWEEP', extreme)
+            if self.pa.checkReject(df1m, rng, plan.side):
+                return Trigger(plan, 'REJECT')
+        return None
+
+    def _stopPrice(self, plan: Playbook, trigger: Trigger) -> float:
+        '结构止损为底; 有扫损极值时放到极值外侧(只放宽不收紧)'
+        if trigger.extreme <= 0:
+            return plan.stopPrice
+        pad = 0.3 * self.atr5m
+        return (min(plan.stopPrice, trigger.extreme - pad) if plan.side == kLong
+                else max(plan.stopPrice, trigger.extreme + pad))
 
     @staticmethod
     def _dropForming1m(frame: pd.DataFrame) -> pd.DataFrame:
@@ -383,179 +391,190 @@ class main(contractCTA, testTrade):
             return frame.iloc[:-1].reset_index(drop=True)
         return frame
 
-    # ── 15s 持仓巡检 ──
+    # ── 15s 特殊离场 ──
     def update_15s(self, tabId: str, timeKey: str) -> None:
+        '只处理"开仓后新出现"的极端事件(反向增仓/宏观转向/费率转向); 其余交给止损与止盈'
         pos = self.holding
-        price = self._latestPrice()
-        if pos is None:
-            self.new1hFlag = False
+        if pos is None or self.snap is None:
             return
+        price = self._latestPrice()
         if price is None:
             return
-        rMult = pos.rMult(price)
-        elapsed = time.time() - pos.openedAt
-
-        # 1) 首次达 1.5R 推保本(+双边手续费与滑点缓冲)
-        if not pos.movedBreakeven and rMult >= 1.5:
-            pos.movedBreakeven = True
-            pad = pos.entryPrice * kRoundTripRate
-            self._moveStop(pos, pos.entryPrice + pad if pos.plan.side == kLong else pos.entryPrice - pad)
-            log(f"[mantis 保本] {pos.plan.planId} R={rMult:.2f} stop={pos.stopPrice:.2f}")
-
-        # 2) 8H 死水时间止损
-        if elapsed >= 8 * 3600 and abs(rMult) <= 0.5:
-            self._feedPaper(price)
-            self.closePos(self.perpSym, pos.plan.side, 'bet:100', orderBook=-1, lv=self.leverage)
-            log(f"[mantis 死水平仓] {pos.plan.planId} 持仓={elapsed / 3600:.1f}h R={rMult:.2f}")
-            self._finishPos(pos, price)
+        reason = self._specialExit(pos)
+        if reason is None:
             return
+        self._close(pos, 1.0, price)
+        self._finishPos(pos, price, reason)
 
-        # 3) 连续 2 根 1H 前提失效减仓 50%(每根 1H 只判一次)
-        if not self.new1hFlag:
-            return
-        self.new1hFlag = False
-        pos.invalid1hCount = 0 if self.lastMacroFlowOk else (pos.invalid1hCount + 1)
-        if pos.invalid1hCount >= 2:
-            self._feedPaper(price)
-            self.closePos(self.perpSym, pos.plan.side, 'bet:50', orderBook=-1, lv=self.leverage)
-            log(f"[mantis 前提失效减仓] {pos.plan.planId} 连续2根1H失效, 减仓50%")
-            pos.invalid1hCount = 0
+    def _specialExit(self, pos: HoldingPos) -> str | None:
+        '只在"开仓后新出现"的极端事件离场: 开仓时就存在的条件已由开仓闸门处理, 不能当离场理由'
+        side = pos.plan.side
+        if self.flow1h is not None:
+            pImb, dOi = self.flow1h.signed(side).pImb, self.flow1h.dOi
+            wasBad = pos.entryPImb < -0.35 and pos.entryDOi > 0.01
+            if pImb < -0.35 and dOi > 0.01 and not wasBad:
+                return f'1h反向增仓 顺向失衡={pImb:.2f} dOi={dOi:.3f}'
+        macro = self.snap.macroState
+        if macroAlign(macro, side) < 0 and macroAlign(pos.entryMacro, side) >= 0:
+            return f'宏观转向{macro}'
+        funding = self.snap.fundingPct
+        if side == kLong and pos.entryFunding < self.FUNDING_HOT <= funding:
+            return f'资金费率过热 {pos.entryFunding:.2f}->{funding:.2f}'
+        if side == kShort and funding <= self.FUNDING_COLD < pos.entryFunding:
+            return f'资金费率过冷 {pos.entryFunding:.2f}->{funding:.2f}'
+        return None
 
-    # ── 1s 巡航 / 接近带 / 持仓守卫 ──
+    # ── 1s 巡航 / 接近带 / 持仓 ──
     def update_1s(self, tabId: str, timeKey: str) -> None:
         price = self._latestPrice()
         if price is None or self.atr1h <= 0:
             return
         self._feedPaper(price)
-        pos = self.holding
         if self.state == 'HOLDING':
-            if not self.checkStops(price):   # testTrade.checkStops 模拟交易所 STOP_MARKET, 触发即收尾
-                self._onHolding1s(price)
+            if self.checkStops(price):   # testTrade.checkStops 模拟交易所 STOP_MARKET
+                pos = self.holding
+                pos.realized += self._lastProfit()
+                self._finishPos(pos, price, '结构止损')
                 return
-            rMult = pos.rMult(price)
-            log(f"[mantis STOP] {pos.plan.planId} price={price:.2f} stop={pos.stopPrice:.2f} R={rMult:.2f}")
-            self._finishPos(pos, price)
+            self._onHolding1s(price)
             return
         if self.isSleeping():
             return
         if self.state == 'IDLE':
             self._tryCompile()   # 价格晚到/快照晚到时的补编
+            self._extendPoi(price)
             self._scanIdle(price)
             return
+        self._extendPoi(price)
         self._scanReady(price)
 
     def _scanIdle(self, price: float) -> None:
-        '巡航: 在接近带内按“到 core 距离 > 周期权重 > fresh > 触碰”排序, 只武装最优的一个位'
+        '巡航: 只在最近一圈位里武装离现价最近的那一个'
         band = 0.5 * self.atr1h
-        now = time.time()
         if self.compiledPrice and abs(price - self.compiledPrice) > 0.75 * self.atr1h:
             self.dirty = True
             self._tryCompile()
-        candidates: dict[str, tuple[tuple, Playbook]] = {}
+        best = None
         for plan in self.playbooks:
-            poi, key = plan.poi, plan.poi.key
-            if key in self.exhaustedPois or self._isDropped(poi) or self._inCooldown(poi):
+            zone = plan.poi
+            if self._isDropped(zone):
                 continue
-            if not (poi.coreLow - band) <= price <= (poi.coreHigh + band):
+            if not (zone.low - band) <= price <= (zone.high + band):
                 continue
-            dist = max(poi.coreLow - price, price - poi.coreHigh, 0.0)
-            rank = (round(dist / max(self.atr1h, 1e-9), 2), 0 if poi.state == 'fresh' else 1,
-                    round(poi.coreWidth / max(self.atr1h, 1e-9), 2), -poi.weight, -len(poi.cycles))
-            if key not in candidates or rank < candidates[key][0]:
-                candidates[key] = (rank, plan)
-        if not candidates:
+            dist = max(zone.low - price, price - zone.high, 0.0)
+            rank = (round(dist / max(self.atr1h, 1e-9), 2), 0 if zone.state == 'fresh' else 1, -zone.weight)
+            if best is None or rank < best[0]:
+                best = (rank, plan)
+        if best is None:
             return
-        bestKey, (_, plan) = min(candidates.items(), key=lambda item: item[1][0])
-        poi = plan.poi
-        self.state, self.activePoiKey, self.readySince, self.lowConfSince = 'READY', bestKey, now, 0.0
-        self.readyFrom = 'above' if price >= poi.mid else 'below'
-        log(f"[mantis READY] poi={poi.side}[{poi.tf or ','.join(poi.cycles)}] "
-            f"区间=[{poi.coreLow:.6g},{poi.coreHigh:.6g}] price={price:.2f} state={poi.state} "
-            f"剧本={[p.planId for p in self.playbooks if p.poi.key == bestKey]}")
+        zone = best[1].poi
+        self.state, self.activePoiKey = 'READY', zone.key
+        self.readySince, self.lowConfSince = time.time(), 0.0
+        self.readyFrom = 'above' if price >= zone.mid else 'below'
+        plans = [plan.planId for plan in self.playbooks if plan.poi.key == zone.key]
+        log(f"[就位] {zoneText(zone)} price={price:.1f} 距{(zone.mid - price) / price:+.2%} 剧本={plans}")
 
     def _scanReady(self, price: float) -> None:
-        'READY: 从来向走回=保留; 穿过远端=突破(有 BREAK 剧本时不丢位, 只回巡航等回踩) / 超时钝化'
+        'READY: 从区间内走开=保留; 穿过远端=突破(有 BREAK 计划时不丢位, 回踩再武装) / 超时钝化'
         plans = [p for p in self.playbooks if p.poi.key == self.activePoiKey]
         if not plans:
             self._toIdle()
             return
-        poi = plans[0].poi
+        zone = plans[0].poi
         band = 0.5 * self.atr1h
         farBand = band * 1.5 if any(p.mode == 'BREAK' for p in plans) else band
-        beyondFar = price < (poi.coreLow - farBand) if self.readyFrom == 'above' else price > (poi.coreHigh + farBand)
+        beyondFar = price < (zone.low - farBand) if self.readyFrom == 'above' else price > (zone.high + farBand)
         if beyondFar:
             if any(p.mode == 'BREAK' for p in plans):
                 self._toIdle()   # 没等到 1m 回踩, 不删位, 下次回踩还能再武装
             else:
-                self._retirePoi(poi, '被突破, 结构大概率已变')
+                self._retirePoi(zone, '被突破, 结构大概率已变')
                 self._toIdle()
             return
-        if price < (poi.coreLow - band) or price > (poi.coreHigh + band):
+        if price < (zone.low - band) or price > (zone.high + band):
             self._toIdle()
             return
         if (time.time() - self.readySince) >= self.READY_TIMEOUT:
-            self.exhaustedPois.add(self.activePoiKey)
-            log(f"[mantis 钝化] poi={poi.key} 停留{(time.time() - self.readySince) / 60:.0f}min 无信号")
+            log(f"[钝化] {zoneText(zone)} 停留{(time.time() - self.readySince) / 60:.0f}min 无信号")
+            self._retirePoi(zone, '钝化')
             self._toIdle()
 
+    # ── 盘中破位: 追加下一个位, 不删原位 ──
+    def _extendPoi(self, price: float) -> None:
+        '盘中新高/新低: 从全量位表追加现价之外的最近 S/R; 原有位保留(可能收回), 等新快照再整理'
+        if self.snap is None or not self.pois:
+            return
+        added = []
+        if not any(z.side == 'R' and z.high >= price for z in self.pois):
+            nxt = self._nextLevel(price, 'R')
+            if nxt is not None:
+                self.pois.append(nxt)
+                added.append(nxt)
+        if not any(z.side == 'S' and z.low <= price for z in self.pois):
+            nxt = self._nextLevel(price, 'S')
+            if nxt is not None:
+                self.pois.append(nxt)
+                added.append(nxt)
+        if not added:
+            return
+        log(f"[mantis 扩展] price={price:.1f} 盘中破位 追加 {[zoneText(z) for z in added]} "
+            f"原{len(self.pois) - len(added)}个位保留")
+        self.dirty = True
+        self._tryCompile()
+
+    def _nextLevel(self, price: float, side: str) -> PoiZone | None:
+        '全量位表里现价之外最近的一个同角色位(跳过已丢弃); 没有就 Fib 外推'
+        isR = side == 'R'
+        cands = [z for z in self.snap.ladder
+                 if z.side == side and (z.low >= price if isR else z.high <= price)
+                 and not self._isDropped(z)
+                 and not any(_sameZone(z.low, z.high, p) for p in self.pois)]
+        if cands:
+            return min(cands, key=lambda z: z.low) if isR else max(cands, key=lambda z: z.high)
+        values = [v for v in (self.snap.fibUp if isR else self.snap.fibDown)
+                  if v > 0 and (v > price if isR else v < price)]
+        if not values:
+            return None
+        mid = min(values) if isR else max(values)
+        atr = self.snap.atr4h or price * 0.01
+        half = 0.15 * atr
+        return PoiZone(low=mid - half, high=mid + half, mid=mid, weight=1, side=side,
+                       kind='H' if isR else 'L', tf='Fib', state='fresh', touches=1,
+                       sources=(('Fib', 'H' if isR else 'L', mid),), atr=atr)
+
     def _onHolding1s(self, price: float) -> None:
-        '持仓盯盘(平仓优先级): 反向级联应急 > 顺向级联锁利 > TP2 全平 > TP1 分支'
+        '持仓: 反向级联应急 > 止盈阶梯(到一段平50%并上移止损, 最后一段全平); 不做 1.5R 归零'
         pos = self.holding
         if self.atr5m <= 0:
             return
-        side = pos.plan.side
-        isLong = side == kLong
-        rMult = pos.rMult(price)
+        side, isLong = pos.plan.side, pos.plan.side == kLong
+        r = pos.rMult(price)
 
-        # 1) 反向级联应急: 平 50% + 止损至少推到入场价(只做一次, 与 1.5R 保本互不屏蔽)
-        if self.cascadeSide and self.cascadeSide != side and not pos.cascadeCut \
-                and abs(self.move3m) > 1.5 * self.atr5m:
-            pos.cascadeCut = True
-            self.closePos(self.perpSym, side, 'bet:50', orderBook=-1, lv=self.leverage)
-            self._moveStop(pos, pos.entryPrice)
-            log(f"[mantis 反向级联] {pos.plan.planId} R={rMult:.2f} 平50% 推保本 {pos.stopPrice:.2f}")
+        # 1) 反向级联: 对手方去杠杆踩踏, 平掉全部
+        if self.cascadeSide and self.cascadeSide != side and abs(self.move3m) > 1.5 * self.atr5m:
+            self._close(pos, 1.0, price)
+            self._finishPos(pos, price, f'反向级联 move3m={self.move3m:.0f}')
             return
 
-        # 2) 顺向级联锁利(防重入): 浮盈 >= 1.5R -> 平 40% + 止损推至 1.0R
-        if self.cascadeSide == side and rMult >= 1.5 and not pos.cascadeLocked:
-            pos.cascadeLocked = True
-            self.closePos(self.perpSym, side, 'bet:40', orderBook=-1, lv=self.leverage)
-            self._moveStop(pos, pos.entryPrice + pos.riskUnit if isLong else pos.entryPrice - pos.riskUnit)
-            log(f"[mantis 顺向级联锁利] {pos.plan.planId} R={rMult:.2f} 平40% 锁1.0R {pos.stopPrice:.2f}")
+        # 2) 止盈阶梯: 到一段平 50% 并把止损上移到上一段(第一段上移到入场价)
+        if pos.stage >= len(pos.stages):
             return
-
-        # 3) TP2: 到价全平(止盈位随 POI 刷新, 只向有利方向移动)
-        if (price >= pos.tp2Px) if isLong else (price <= pos.tp2Px):
-            self.closePos(self.perpSym, side, 'bet:100', orderBook=-1, lv=self.leverage)
-            log(f"[mantis TP2全平] {pos.plan.planId} price={price:.2f} tp2={pos.tp2Px:.2f} R={rMult:.2f}")
-            self._finishPos(pos, price)
+        target = pos.stages[pos.stage]
+        if not ((price >= target) if isLong else (price <= target)):
             return
-
-        # 4) 触及 TP1 分支: 未到过 TP1 且无峰值记录则继续持有
-        hitTp1 = (price >= pos.tp1Px) if isLong else (price <= pos.tp1Px)
-        if not hitTp1 and pos.tp1Peak == 0.0:
+        if pos.stage == len(pos.stages) - 1:
+            self._close(pos, 1.0, price)
+            self._finishPos(pos, price, f'止盈{pos.stage + 1}/{len(pos.stages)}')
             return
-        pos.tp1Peak = max(pos.tp1Peak, price) if isLong else min(pos.tp1Peak or price, price)
-        pullback = (pos.tp1Peak - price) if isLong else (price - pos.tp1Peak)
-        brokeClean = ((price - pos.tp1Px) if isLong else (pos.tp1Px - price)) > 0.5 * self.atr5m
-
-        # 丝滑击穿 TP1 超 0.5*ATR_5m -> 不止盈, 止损推至 TP1 边界锁利
-        if brokeClean and not pos.tp1Handled:
-            pos.tp1Handled = True
-            self._moveStop(pos, pos.tp1Px)
-            log(f"[mantis 丝滑击穿] {pos.plan.planId} 止损推至TP1 {pos.stopPrice:.2f}")
-            return
-        # 刺穿后反包收回超 0.6*ATR_5m -> 全平 + 45 分钟同区间冷却
-        if pullback > 0.6 * self.atr5m and not hitTp1:
-            self.closePos(self.perpSym, side, 'bet:100', orderBook=-1, lv=self.leverage)
-            log(f"[mantis 反包全平] {pos.plan.planId} 回吐={pullback:.2f} R={rMult:.2f}")
-            self._finishPos(pos, price, cooldown=True)
-            return
-        # 遇阻回撤超 0.3*ATR_5m -> 平 50% 留底仓博弈 TP2
-        if not pos.tp1Handled and pullback > 0.3 * self.atr5m:
-            pos.tp1Handled = True
-            self.closePos(self.perpSym, side, 'bet:50', orderBook=-1, lv=self.leverage)
-            log(f"[mantis TP1减仓] {pos.plan.planId} 回撤={pullback:.2f} 平50%")
+        realized = self._close(pos, 0.5, price)
+        pad = pos.entryPrice * kRoundTripRate
+        be = pos.entryPrice + pad if isLong else pos.entryPrice - pad
+        self._moveStop(pos, pos.stages[pos.stage - 1] if pos.stage else be)
+        fill = self._lastFill() or price
+        log(f"[止盈] 阶段{pos.stage + 1}/{len(pos.stages)} {side} "
+            f"开{pos.entryPrice:.1f}→平{fill:.1f} 平50% 本笔{realized:+.1f}U "
+            f"止损→{pos.stopPrice:.1f} R={r:+.2f}")
+        pos.stage += 1
 
     # ── 收尾与辅助 ──
     def _moveStop(self, pos: HoldingPos, price: float) -> None:
@@ -563,22 +582,43 @@ class main(contractCTA, testTrade):
         pos.stopPrice = max(pos.stopPrice, price) if pos.plan.side == kLong else min(pos.stopPrice, price)
         self.amendStop(self.perpSym, pos.plan.side, pos.stopPrice)
 
+    def _close(self, pos: HoldingPos, frac: float, price: float) -> float:
+        '按比例平仓并把已实现盈亏累计到持仓上(实盘取不到记录时返回 0)'
+        self._feedPaper(price)
+        self.closePos(self.perpSym, pos.plan.side, f'bet:{frac * 100:g}', orderBook=-1, lv=self.leverage)
+        realized = self._lastProfit()
+        pos.realized += realized
+        return realized
+
+    def _lastProfit(self) -> float:
+        records = getattr(self, 'getRecords', lambda: [])()
+        return float(records[-1].get('profit', 0.0) or 0.0) if records else 0.0
+
+    def _lastFill(self) -> float:
+        '最近一笔平仓的实际成交价(模拟载体); 取不到返回 0'
+        records = getattr(self, 'getRecords', lambda: [])()
+        for record in reversed(records):
+            if record.get('kind') in ('close', 'stop') and record.get('average'):
+                return float(record['average'])
+        return 0.0
+
     def _retirePoi(self, poi: PoiZone, reason: str) -> None:
-        '本地丢弃该位(按价格区间记, 新快照发布前不再武装): 消费/突破/低分失效都走这里'
-        self.exhaustedPois.add(poi.key)
+        '本地丢弃该位(按价格区间记, 新快照发布前不再武装)'
         self.droppedPois.append((poi.low, poi.high, time.time()))
-        log(f"[mantis DROP] poi={poi.side}[{','.join(poi.cycles)}] 区间=[{poi.low:.6g},{poi.high:.6g}] 原因={reason}")
+        log(f"[mantis DROP] {zoneText(poi)} 原因={reason}")
 
-    def _isNetLoss(self, pos: HoldingPos, price: float) -> bool:
-        '按双边成本(手续费+滑点)折算后的净额方向: 结构上赚但不够成本也算亏'
-        cost = pos.entryPrice * kRoundTripRate
-        return price > pos.entryPrice - cost if pos.plan.side == kShort else price < pos.entryPrice + cost
+    @staticmethod
+    def _netPnl(pos: HoldingPos, price: float) -> float:
+        '按双边成本折算的净额(实盘无成交记录时的兜底)'
+        move = (price - pos.entryPrice) / pos.entryPrice * (1 if pos.plan.side == kLong else -1)
+        return pos.notional * (move - kRoundTripRate)
 
-    def _finishPos(self, pos: HoldingPos, price: float, cooldown: bool = False) -> None:
-        '平仓收尾: 按净额判胜负 + 可选同区间冷却 + 回到巡航(回到 IDLE 时补编待编译的剧本)'
-        if cooldown:
-            self.zoneCooldown.append((pos.plan.poi.low, pos.plan.poi.high, time.time() + kCooldownSec))
-        self.onTradeClosed(self._isNetLoss(pos, price))
+    def _finishPos(self, pos: HoldingPos, price: float, reason: str) -> None:
+        '平仓收尾: 用已实现净额判胜负(不再用触发瞬间价格), 回到巡航并补编待编译剧本'
+        pnl = pos.realized or self._netPnl(pos, price)
+        fill = self._lastFill() or price
+        self.onTradeClosed(pnl < 0)
+        log(closeText(reason, pos, fill, pos.rMult(fill), pnl, time.time() - pos.openedAt))
         self.holding = None
         self._toIdle()
 
@@ -588,7 +628,7 @@ class main(contractCTA, testTrade):
         self.readyFrom = ''
         self.lowConfSince = 0.0
         pending, self.pendingSnap = self.pendingSnap, None
-        if pending is not None and (self.snap is None or pending.revision > self.snap.revision):
+        if pending is not None:
             self._applySnapshot(pending)
         self._tryCompile()
 
@@ -597,7 +637,6 @@ class main(contractCTA, testTrade):
         self.feed(price, int(time.time() // 60))
 
     def _realEquity(self) -> float:
-        '交易所真实净值(未激活/无数据时为 0)'
         return contractCTA.equity(self)
 
     def equity(self) -> float:

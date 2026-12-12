@@ -2,23 +2,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from server.market import kLong, kShort
+from server.market import kLong
 
 if TYPE_CHECKING:  # POI 数据结构由 trend.poi 指标定义, 这里只做类型标注
     from server.indicators.trend.poi import PoiZone
 
-# (方向, 模式) => 剧本 ID
-kPlanIds = {
-    (kLong, 'REVERSAL'): 'LONG_AT_S1',
-    (kShort, 'BREAK'): 'SHORT_BREAK_S1',
-    (kShort, 'REVERSAL'): 'SHORT_AT_R1',
-    (kLong, 'BREAK'): 'LONG_BREAK_R1',
-}
-
 
 @dataclass(frozen=True)
 class TpTarget:
-    '止盈目标: mid=来源 POI 中心价(0 表示 Fib/VP/ATR 外推), 持仓后按 mid 跟随 POI 刷新'
+    '止盈目标: mid=来源 POI 中心价(0 表示 Fib/VP/ATR 外推)'
     price: float
     mid: float = 0.0
     source: str = 'POI'
@@ -26,15 +18,30 @@ class TpTarget:
 
 @dataclass
 class Playbook:
-    '剧本: 到价后由 1m 价格行为扣扳机; macro=编译时的宏观态(打分用, 不再回读快照)'
+    '交易计划: 方向 / 入场参考 / 结构止损 / 多阶段止盈阶梯'
     planId: str
-    side: str       # LONG / SHORT
-    mode: str       # REVERSAL(扫损/拒绝) / BREAK(突破回踩)
+    side: str           # LONG / SHORT
+    mode: str           # REVERSAL(位内反转) / BREAK(穿越回踩)
     poi: PoiZone
-    tp1: TpTarget
-    tp2: TpTarget
+    entry: float        # 参考入场价(实际按 1m 触发价成交)
+    stopPrice: float    # 结构止损
+    stages: tuple[TpTarget, ...]   # 止盈阶梯: 第一个=下个 POI, 之后=下个POI/VP/Fib
     riskMult: float
     macro: str
+
+    @property
+    def tp1(self) -> TpTarget:
+        return self.stages[0]
+
+    @property
+    def risk(self) -> float:
+        return abs(self.entry - self.stopPrice)
+
+    @property
+    def rr(self) -> float:
+        '按参考入场价估算的盈亏比(以第一段为目标)'
+        reward = (self.tp1.price - self.entry) if self.side == kLong else (self.entry - self.tp1.price)
+        return reward / self.risk if self.risk > 0 else 0.0
 
 
 @dataclass(frozen=True)
@@ -52,14 +59,14 @@ class HoldingPos:
     stopPrice: float
     riskUnit: float
     openedAt: float
-    tp1Px: float = 0.0
-    tp2Px: float = 0.0
-    movedBreakeven: bool = False    # 1.5R 保本只做一次
-    cascadeCut: bool = False        # 反向级联应急减仓只做一次(与保本互不屏蔽)
-    cascadeLocked: bool = False
-    tp1Handled: bool = False
-    tp1Peak: float = 0.0
-    invalid1hCount: int = 0
+    stages: tuple[float, ...] = ()   # 止盈阶梯价格
+    notional: float = 0.0
+    realized: float = 0.0            # 已实现盈亏(含分批), 用于平仓后判胜负
+    stage: int = 0                   # 下一段待触发的止盈下标
+    entryMacro: str = ''             # 开仓时的宏观态, 只在"转向"时离场
+    entryFunding: float = 0.5        # 开仓时的资金费率分位, 只在"转向极端"时离场
+    entryPImb: float = 0.0           # 开仓时的1h顺向失衡, 只在"反向增仓"新出现时离场
+    entryDOi: float = 0.0
 
     def rMult(self, price: float) -> float:
         '当前浮盈折算成 R 倍数(1R = 开仓时的止损距离)'

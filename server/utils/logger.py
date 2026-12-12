@@ -5,18 +5,18 @@ from server.utils.common import str2time
 
 _logLock = threading.RLock()
 
-#log显示时间,其他显示 类+调用位置
+#所有级别统一用触发时间做前缀; 如需改回 类+调用位置 前缀, 恢复下方注释块
 def _logBase(tag: str, *args) -> None:
     des = '[' + str2time('strNow') + ']' 
-    if tag == kLog:
-        try:
-            frame = sys._getframe(2)
-            fileName = os.path.splitext(os.path.basename(frame.f_code.co_filename))[0]
-            funcName = frame.f_code.co_name
-            lineNo = frame.f_lineno
-            des = f"[{fileName}.{funcName}:{lineNo}]"
-        except (ValueError, AttributeError):
-            des = "[Unknown_Location]"
+    # if tag == kLog:
+    #     try:
+    #         frame = sys._getframe(2)
+    #         fileName = os.path.splitext(os.path.basename(frame.f_code.co_filename))[0]
+    #         funcName = frame.f_code.co_name
+    #         lineNo = frame.f_lineno
+    #         des = f"[{fileName}.{funcName}:{lineNo}]"
+    #     except (ValueError, AttributeError):
+    #         des = "[Unknown_Location]"
     message = ''.join(map(str, args))
     fullMessage = des + message
     with _logLock:

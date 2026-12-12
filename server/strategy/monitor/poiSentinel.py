@@ -6,16 +6,12 @@ from server.market import eMarketId
 from server.strategy.base.contractCTA import contractCTA
 from server.utils import evtReturn, kEvt_Market, log, spot, swapU, warn
 
-# 更新组: 触发周期 -> 本次要重新提取的 K线周期; 1M 只做背景, 不入 near 列表
+# 更新组: 触发周期 -> 本次要重新提取的 K线周期
 kGroups = {'1d': ('1W', '1D'), '4h': ('4h',), '1h': ('1h',)}
 kTfs = tuple(tf for group in kGroups.values() for tf in group)
-kNearTfs = ('1W', '1D', '4h', '1h')   # 每周期取最近 2 个, 最多 8 个
-kFetch = {'1W': 1095, '1D': 1095, '4h': 365, '1h': 90}   # 本地 5m 重采样后按天裁剪
+kFetch = {'1W': 1825, '1D': 1825, '4h': 730, '1h': 180}   # 本地 5m 重采样后按天裁剪
 kMinBars = {'1W': 30, '1D': 30, '4h': 20, '1h': 20}
-# 离现价太远的位不进入 near(下次价格回来时会重新被选中); 1D 15% 能覆盖 50k 这类 6~7% 的日线位
-kMaxNearPct = {'1W': 0.30, '1D': 0.10, '4h': 0.08, '1h': 0.04}
-kMaxHalfPct = {'1W': 0.015, '1D': 0.0075, '4h': 0.005, '1h': 0.0035}
-kKeepBrokenDays = {'1W': 730, '1D': 365, '4h': 180, '1h': 180}
+kMaxShow = 4          # 每个方向最多保留几个位: 一个周期取最近的一条, 覆盖 1W/1D/4h/1h
 
 
 @dataclass(frozen=True)
@@ -30,23 +26,24 @@ class PoiSnapshot:
     fundingPct: float
     fibUp: tuple[float, ...]
     fibDown: tuple[float, ...]
-    activePois: tuple[PoiZone, ...]   # 每周期最近 S/R, 不合并
+    supports: tuple[PoiZone, ...]      # 现价下方/所在的支撑, 由近到远
+    resistances: tuple[PoiZone, ...]   # 现价上方/所在的阻力, 由近到远
     updatedAt: float
-    revision: int = 0                # 只在 POI 内容变化时 +1
-    trend4h: int = 0                 # -1/0/1, 4h 自身趋势(只做小权重)
-    contextPois: tuple[PoiZone, ...] = ()   # 合并簇, 仅背景/止盈; MERGE=False 时为空
+    revision: int = 0
+    trend4h: int = 0
+    price: float = 0.0
+    ladder: tuple[PoiZone, ...] = ()   # 全部位(未截断), 供 mantis 盘中破位后找下一个 S/R
 
 
 class poiSentinel(contractCTA):
-    """币 长中周期 POI: 每个周期只更新自己的区间缓存, 发布时取每周期最近 S/R
+    """水平位哨兵: 每个周期提取平行高低点, 只发布现价最近的一圈 S/R
 
-    1d 更新 1W/1D 区间 + 宏观/VP/Fib; 4h、1h 只更新各自周期。
-    POI 不合并(MERGE=False), broken 位保留观察期并由策略决定是否交易。
+    角色由本周期收盘价决定, 只有收盘穿出区间(新低/新高)才翻转, 盘中价格穿越不改角色;
+    结构位不够时再用 Fib 外推补一条。
     """
 
     EX_NAME = 'binance'
     BASE_COIN = 'BTC/USDT'
-    MERGE = False              # 保留 merge 功能, 默认关闭
 
     async def load(self) -> None:
         self.perpSym = swapU(self.BASE_COIN)
@@ -60,14 +57,15 @@ class poiSentinel(contractCTA):
             'vpvr': 'volume.vpvr',
             'cvd': 'volume.cvd',
             'funding': 'other.fundingBasis'})
-        self.poi.delimit(volume=False, maxHalfPct=kMaxHalfPct, keepBrokenDays=kKeepBrokenDays)
+        self.poi.delimit()
         self.kLine.delimit(self.EX_NAME, [self.perpSym, self.spotSym], enableOf=True)
         self.vpvr.delimit(days=90, rolling=False)
         self.cvd.delimit(days=90)
 
-        self._zones: dict[str, list[PoiZone]] = {}
+        self._levels: dict[str, list[PoiZone]] = {}
+        self._barTs: dict[str, object] = {}          # 每个周期最后一次重算的已收盘K线
+        self._ladder: tuple[PoiZone, ...] = ()       # 全部合并位(未截断), 供快照/盘中扩展
         self._atr: dict[str, float] = {}
-        self._active: dict[str, PoiZone] = {}
         self._content = None
         self._rev = 0
         self._trend4h = 0
@@ -86,7 +84,7 @@ class poiSentinel(contractCTA):
         await self._update('1h')
 
     async def _update(self, key: str) -> None:
-        '取本地 5m 重采样 K线 → 提取本组周期 POI →(1d)宏观/趋势 → 资金费率 → 发布'
+        '取本地 5m 重采样 K线 -> 提取本组水平位 ->(1d)宏观/趋势/Fib -> 资金费率 -> 发布'
         await self.kLine.refresh(self.perpSym)
         frames = {}
         for tf in kGroups[key]:
@@ -94,9 +92,14 @@ class poiSentinel(contractCTA):
             if pdObj.size() < kMinBars[tf]:
                 warn(f'[poiSentinel] {tf} K线不足: {pdObj.size()}<{kMinBars[tf]}, 跳过本轮')
                 return
-            frames[tf] = toFrame(pdObj.getIndicators(self.atr, self.ms))
-            self._zones[tf] = self.poi.zones(frames[tf], tf)
-            self._atr[tf] = lastValue(frames[tf], 'atr')
+            frame = toFrame(pdObj.getIndicators(self.atr, self.ms))
+            frames[tf] = frame
+            barTs = frame['candle_begin_time'].iloc[-1]
+            if self._barTs.get(tf) == barTs and self._levels.get(tf):
+                continue          # 同一根已收盘K线: 位不重算, 避免每次触发都改价
+            self._levels[tf] = self.poi.levels(frame, tf)
+            self._barTs[tf] = barTs
+            self._atr[tf] = lastValue(frame, 'atr')
         if key == '4h':
             self._trend4h = self._calcTrend(frames['4h'])
 
@@ -116,13 +119,7 @@ class poiSentinel(contractCTA):
                 ('BULLISH', close > vah and slope > 0),
                 ('BEARISH', close < val and slope < 0)) if hit), 'RANGE')
             self._vp = (poc, vah, val)
-            swingHigh, swingLow = df1d['swing_high'].dropna(), df1d['swing_low'].dropna()
-            self._fibUp, self._fibDown = (), ()
-            if self._macro == 'PRICE_DISCOVERY' and not swingHigh.empty and not swingLow.empty \
-                    and swingHigh.iloc[-1] > swingLow.iloc[-1]:
-                hi, lo = float(swingHigh.iloc[-1]), float(swingLow.iloc[-1])
-                self._fibUp = tuple(self.ms.fibTargets(lo, hi).values())
-                self._fibDown = tuple(hi - (hi - lo) * ratio for ratio in (0.618, 1.0, 1.272))
+            self._fibUp, self._fibDown = self._fib(df1d)
 
         try:
             req = evtReturn(kEvt_Market, 'storageSubscribe', eMarketId['gcFunding'], self.EX_NAME, self.perpSym, [])
@@ -134,72 +131,108 @@ class poiSentinel(contractCTA):
         except Exception as exception:
             warn(f'[poiSentinel] 资金费率更新失败, 沿用上一值: {exception}')
 
-        if len(self._zones) < len(kTfs):
+        if len(self._levels) < len(kTfs):
             return
         price = self._latestPrice()
         if price is None:
             price = lastValue(frames[kGroups[key][-1]], 'close')
-        near = self._selectNear(price)
-        context = self._mergeContext() if self.MERGE else ()
-        content = (near, context, self._macro, self._trend4h, self._vp, self._fibUp, self._fibDown)
+        supports, resistances = self._select(price)
+        content = self._signature(supports, resistances)
         changed = content != self._content
         if changed:
             self._content = content
             self._rev += 1
         self.publishState('poiSnapshot', PoiSnapshot(
             symbol=self.BASE_COIN, macroState=self._macro,
-            atr1d=self._atr['1D'], atr4h=self._atr['4h'],
-            vpPoc=self._vp[0], vpVah=self._vp[1], vpVal=self._vp[2],
-            fundingPct=self._funding, fibUp=self._fibUp, fibDown=self._fibDown,
-            activePois=near, updatedAt=time.time(), revision=self._rev,
-            trend4h=self._trend4h, contextPois=context))
-        if not changed:
-            return
-        now = {zone.key: zone for zone in near}
-        fmt = lambda z: f"{z.side}[{z.tf or ','.join(z.cycles)}] {z.low:.6g}~{z.high:.6g} " \
-                        f"core={z.coreLow:.6g}~{z.coreHigh:.6g} w{z.weight:g} {z.state}"
-        added = [fmt(z) for k, z in now.items() if k not in self._active]
-        removed = [fmt(z) for k, z in self._active.items() if k not in now]
-        updated = [f"{fmt(now[k])} <- {fmt(old)}" for k, old in self._active.items()
-                   if k in now and now[k] != old]
-        self._active = now
-        log(f"[poiSentinel rev{self._rev} cycle[{key}]] macro={self._macro} trend4h={self._trend4h} "
-            f"funding={self._funding:.2f} near={len(near)} +{added} -{removed} ~{updated}")
+            atr1d=self._atr.get('1D', 0.0), atr4h=self._atr.get('4h', 0.0), vpPoc=self._vp[0],
+            vpVah=self._vp[1], vpVal=self._vp[2], fundingPct=self._funding,
+            fibUp=self._fibUp, fibDown=self._fibDown, supports=supports, resistances=resistances,
+            updatedAt=time.time(), revision=self._rev, trend4h=self._trend4h, price=price,
+            ladder=self._ladder))
+        if changed:
+            self._log(price, supports, resistances)
 
-    def _selectNear(self, price: float) -> tuple[PoiZone, ...]:
-        '每周期取最近支撑/阻力, 最多 2 个; 离现价超过该周期阈值的位不进入观察'
-        out: list[PoiZone] = []
-        for tf in kNearTfs:
-            zones = self._zones.get(tf) or []
-            if not zones:
+    def _signature(self, supports: tuple[PoiZone, ...], resistances: tuple[PoiZone, ...]):
+        '只把"位本身变了"算作新 POI: 价格波动/排序变化/区间内角色不变都不触发重编'
+        zones = tuple(sorted((z.key, round(z.low, 6), round(z.high, 6), z.touches)
+                             for z in (*resistances, *supports)))
+        return (zones, self._macro, self._trend4h, tuple(round(v, 6) for v in self._vp),
+                self._fibUp, self._fibDown)
+
+    def _fib(self, df1d) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        '取最后一组已确认的日线摆动高低点做 Fib 外推'
+        swingHigh, swingLow = df1d['swing_high'].dropna(), df1d['swing_low'].dropna()
+        if swingHigh.empty or swingLow.empty:
+            return (), ()
+        hi, lo = float(swingHigh.iloc[-1]), float(swingLow.iloc[-1])
+        return self.poi.fibExtensions(lo, hi) if hi > lo else ((), ())
+
+    def _select(self, price: float) -> tuple[tuple[PoiZone, ...], tuple[PoiZone, ...]]:
+        '每个周期各取最近的一条 S/R(取合并前, 保证 4 个周期都看得到), 再按距现价排序; 缺一侧才用 Fib 补'
+        raw = [z for zones in self._levels.values() for z in zones]
+        self._ladder = tuple(self._merge(raw))       # 合并后的全量位表, 供盘中破位扩展
+        bestS: dict[str, tuple[float, PoiZone]] = {}
+        bestR: dict[str, tuple[float, PoiZone]] = {}
+        for zone in raw:
+            if zone.side == 'S' and zone.low <= price:
+                dist = max(0.0, price - zone.high)
+                if zone.tf not in bestS or dist < bestS[zone.tf][0]:
+                    bestS[zone.tf] = (dist, zone)
+            elif zone.side == 'R' and zone.high >= price:
+                dist = max(0.0, zone.low - price)
+                if zone.tf not in bestR or dist < bestR[zone.tf][0]:
+                    bestR[zone.tf] = (dist, zone)
+        supports = [z for _, z in sorted(bestS.values(), key=lambda item: item[0])]
+        resistances = [z for _, z in sorted(bestR.values(), key=lambda item: item[0])]
+        supports = list(self._fill(supports[:kMaxShow], self._fibDown, price, 'S'))
+        resistances = list(self._fill(resistances[:kMaxShow], self._fibUp, price, 'R'))
+        return tuple(supports), tuple(resistances)
+
+    def _merge(self, levels: list[PoiZone]) -> list[PoiZone]:
+        '同角色且价位几乎重合的跨周期位只留权重大的那个(不扩宽区间)'
+        levels = sorted(levels, key=lambda z: (z.side, z.mid))
+        merged: list[PoiZone] = []
+        for zone in levels:
+            prev = merged[-1] if merged else None
+            if prev and prev.side == zone.side and abs(prev.mid - zone.mid) <= 0.15 * max(prev.atr, zone.atr):
+                keep = prev if prev.weight >= zone.weight else zone
+                merged[-1] = replace(keep, touches=prev.touches + zone.touches,
+                                     weight=prev.weight + zone.weight,
+                                     sources=prev.sources + zone.sources)
                 continue
-            picked: list[PoiZone] = []
-            inside = [z for z in zones if z.coreLow <= price <= z.coreHigh]
-            if inside:
-                picked.append(max(inside, key=lambda z: z.weight))
-            below = [z for z in zones if z.coreHigh < price]
-            above = [z for z in zones if z.coreLow > price]
-            if below:
-                z = max(below, key=lambda z: z.coreHigh)
-                if abs(z.mid - price) / price <= kMaxNearPct[tf]:
-                    picked.append(z)
-            if above:
-                z = min(above, key=lambda z: z.coreLow)
-                if abs(z.mid - price) / price <= kMaxNearPct[tf]:
-                    picked.append(z)
-            unique = {z.key: z for z in picked}
-            for z in sorted(unique.values(), key=lambda z: abs(z.mid - price))[:2]:
-                out.append(replace(z, side='S' if z.mid <= price else 'R'))
-        return tuple(out)
+            merged.append(zone)
+        return merged
 
-    def _mergeContext(self) -> tuple[PoiZone, ...]:
-        '可选: 合并所有 fresh 位, 仅做背景/止盈; MERGE=False 时不计算'
-        fresh = [z for zones in self._zones.values() for z in zones if z.state == 'fresh']
-        return tuple(self.poi.merge(fresh))
+    def _fill(self, levels: list[PoiZone], fib: tuple[float, ...], price: float, side: str) -> list[PoiZone]:
+        '结构位为空(新高/新低)时用最近一条 Fib 外推位补上'
+        if levels or not fib:
+            return levels[:kMaxShow]
+        values = [value for value in fib if (value < price if side == 'S' else value > price)]
+        if not values:
+            return levels[:kMaxShow]
+        mid = max(values) if side == 'S' else min(values)
+        atr = self._atr.get('4h') or mid * 0.01
+        half = 0.15 * atr
+        zone = PoiZone(low=mid - half, high=mid + half, mid=mid, weight=2, side=side,
+                       kind='L' if side == 'S' else 'H', tf='Fib', state='fresh', touches=1,
+                       sources=(('Fib', 'L' if side == 'S' else 'H', mid),), atr=atr)
+        return [zone]
+
+    def _log(self, price: float, supports: tuple[PoiZone, ...], resistances: tuple[PoiZone, ...]) -> None:
+        atr1h = self._atr.get('1h', 0.0)
+        log(f"[POI rev{self._rev}] price={price:.1f} ATR1h={atr1h:.0f} ATR4h={self._atr.get('4h', 0.0):.0f} "
+            f"macro={self._macro} trend4h={self._trend4h} funding={self._funding:.2f} "
+            f"VP={self._vp[0]:.0f}/{self._vp[1]:.0f}/{self._vp[2]:.0f}")
+        for tag, zones in (('阻力', resistances), ('支撑', supports)):
+            for i, zone in enumerate(zones):
+                flip = ' 翻' if zone.side != ('S' if zone.kind == 'L' else 'R') else ''
+                log(f"  {tag}{'*' if i == 0 else ' '} {zone.side}[{zone.tf}] "
+                    f"{zone.low:.1f}~{zone.high:.1f} 中{zone.mid:.1f} 触{zone.touches} w{zone.weight:g} "
+                    f"{'新' if zone.state == 'fresh' else '破'}{flip} 距{(zone.mid - price) / price:+.2%}")
 
     @staticmethod
     def _calcTrend(frame) -> int:
-        '4h 自身趋势: 收盘/EMA20/EMA50 排列 + EMA20 斜率, 只做小权重'
+        '4h 自身趋势: 收盘/EMA20/EMA50 排列 + EMA20 斜率'
         if len(frame) < 60:
             return 0
         close = frame['close'].astype(float)
