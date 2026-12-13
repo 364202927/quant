@@ -15,6 +15,8 @@ kMonitorEnable = True
 kMonitorSlowSec = 5.0
 kQueueMinSec = 60  # >=该秒数的周期走排队通道(大周期先触发并等其完成)
 isTry = True #全局tryCatch开关: 只吞可恢复的网络异常, 其余照抛
+kOpenMarket = True #交易所功能是否开启
+
 
 def publicIp():
     response = requests.get('https://api.ipify.org?format=json')

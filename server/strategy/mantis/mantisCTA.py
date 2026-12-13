@@ -10,7 +10,7 @@ from server.strategy.base.testTrade import testTrade
 from server.strategy.mantis.confidence import Flow, calcScore, flowOk, kMinScore, macroAlign, makeFlow
 from server.strategy.mantis.models import HoldingPos, Playbook, TpTarget, Trigger
 from server.strategy.mantis.report import closeText, openText, planText, triggerText, zoneText
-from server.utils import evtReturn, kEvt_Market, log, spot, swapU, warn
+from server.utils import ctaLog, ctaWarn, evtReturn, kEvt_Market, spot, swapU
 from server.utils.science import kRoundTripRate
 
 if TYPE_CHECKING:  # 类型标注: 快照来自 poiSentinel
@@ -26,7 +26,7 @@ def _sameZone(low: float, high: float, poi: PoiZone) -> bool:
     return overlap > 0.5 * min(high - low, poi.width)
 
 
-class main(contractCTA, testTrade):
+class mantisCTA(contractCTA, testTrade):
     """Mantis V2: 水平位 -> 交易计划(方向/止损/下个POI止盈) -> 1m触发 -> 大胆持仓
 
     剧本只取"现价最近的支撑/阻力": 每个位给两张计划(位内反转 + 穿越回踩), 方向由位的角色决定,
@@ -94,7 +94,7 @@ class main(contractCTA, testTrade):
         snap = self.readState('poiSentinel', 'poiSnapshot', maxAgeSec=self.SNAP_MAX_AGE)
         if snap is None:
             if self.snap is not None:
-                warn('[mantis] poiSentinel 快照缺失或过期, 不再编译新剧本')
+                ctaWarn('[mantis] poiSentinel 快照缺失或过期, 不再编译新剧本')
             self.snap, self.dirty = None, True
             return
         if self.snap is not None and snap.revision == self.snap.revision:
@@ -107,7 +107,7 @@ class main(contractCTA, testTrade):
                 old = next((p.poi for p in self.playbooks if p.poi.key == self.activePoiKey), None)
                 new = next((z for z in (*snap.supports, *snap.resistances) if z.key == self.activePoiKey), None)
                 if old is None or new is None or (new.low, new.high) != (old.low, old.high):
-                    log(f"[mantis] READY 位已被新快照移除/改价: {self.activePoiKey}")
+                    ctaLog(f"[mantis] READY 位已被新快照移除/改价: {self.activePoiKey}")
                     self._toIdle()
             return
         self._applySnapshot(snap)
@@ -119,7 +119,7 @@ class main(contractCTA, testTrade):
         zones = ' | '.join(f"{z.side}[{z.tf}]{'翻' if z.side != ('S' if z.kind == 'L' else 'R') else ''}"
                           f"{z.low:.1f}~{z.high:.1f}({z.touches}{'新' if z.state == 'fresh' else '破'})"
                           for z in (*snap.resistances[:2], *snap.supports[:2]))
-        log(f"[mantis] 新快照 rev{snap.revision} price={snap.price:.1f} macro={snap.macroState} "
+        ctaLog(f"[mantis] 新快照 rev{snap.revision} price={snap.price:.1f} macro={snap.macroState} "
             f"trend4h={snap.trend4h} 资金费率={snap.fundingPct:.2f} POI: {zones or '无'}")
 
     def _tryCompile(self) -> None:
@@ -134,10 +134,10 @@ class main(contractCTA, testTrade):
             return
         self.playbooks = self._buildPlaybooks(snap, price)
         self.compiledPrice = price
-        log(f"[剧本] price={price:.1f} ATR1h={self.atr1h:.0f} macro={snap.macroState} trend4h={snap.trend4h} "
+        ctaLog(f"[剧本] price={price:.1f} ATR1h={self.atr1h:.0f} macro={snap.macroState} trend4h={snap.trend4h} "
             f"资金费率={snap.fundingPct:.2f} 计划={len(self.playbooks)}")
         for plan in self.playbooks:
-            log(f"  {planText(plan, price)}")
+            ctaLog(f"  {planText(plan, price)}")
 
     def _isDropped(self, poi: PoiZone) -> bool:
         '该价格区间是否仍在丢弃冷却期(到期清理, 价格回来后允许重新观察)'
@@ -245,7 +245,7 @@ class main(contractCTA, testTrade):
         perp1h = await self.kLine.getOrderFlow(self.perpSym, timeFrame='1h')
         spot1h = await self.kLine.getOrderFlow(self.spotSym, timeFrame='1h')
         if perp1h.empty() or spot1h.empty():
-            warn('[mantis] 1h K线为空(行情断流?), 跳过本轮')
+            ctaWarn('[mantis] 1h K线为空(行情断流?), 跳过本轮')
             return
         df = toFrame(perp1h.getIndicators(self.atr, self.cvd))
         sDf = toFrame(self.cvd.calculateTa(spot1h))
@@ -258,7 +258,7 @@ class main(contractCTA, testTrade):
         await self.kLine.refresh(self.perpSym)
         perp5m = await self.kLine.getOrderFlow(self.perpSym, timeFrame='5m')
         if perp5m.empty():
-            warn('[mantis] 5m K线为空(行情断流?), 跳过本轮')
+            ctaWarn('[mantis] 5m K线为空(行情断流?), 跳过本轮')
             return
         df = toFrame(perp5m.getIndicators(self.atr))
         self.oi.apply(df)
@@ -275,7 +275,7 @@ class main(contractCTA, testTrade):
         now = time.time()
         if bool(self.df5m['oi_cascade'].iloc[-1]) and abs(self.move3m) > 2.0 * self.atr5m:
             if now >= self.cascadeUntil:
-                log(f"[mantis CASCADE] move3m={self.move3m:.2f} dOi5m={lastValue(self.df5m, 'delta_oi_5m'):.3f}")
+                ctaLog(f"[mantis CASCADE] move3m={self.move3m:.2f} dOi5m={lastValue(self.df5m, 'delta_oi_5m'):.3f}")
             self.cascadeSide = kLong if self.move3m > 0 else kShort
             self.cascadeUntil = now + 180.0
             return
@@ -287,11 +287,11 @@ class main(contractCTA, testTrade):
         '每分钟更新 3m 位移(级联用); 仅 READY 态继续: 形态匹配 => 流/分闸门 => 下单'
         perp1m = await self.kLine.getCandles(self.perpSym, timeFrame='1m')
         if perp1m.empty():
-            warn('[mantis] 1m K线为空(行情断流?), 跳过本轮')
+            ctaWarn('[mantis] 1m K线为空(行情断流?), 跳过本轮')
             return
         df1m = self._dropForming1m(toFrame(self.pa.calculateTa(perp1m)))
         if df1m.empty:
-            warn('[mantis] 1m 已收盘 K线不足, 跳过本轮')
+            ctaWarn('[mantis] 1m 已收盘 K线不足, 跳过本轮')
             return
         self.move3m = lastValue(df1m, 'move_3m')
         if self.state != 'READY' or self.isSleeping():
@@ -302,7 +302,7 @@ class main(contractCTA, testTrade):
         self.last1mTs = barTs
         spot1m = await self.kLine.getCandles(self.spotSym, timeFrame='1m')
         if spot1m.empty():
-            warn('[mantis] 现货 1m K线为空(行情断流?), 跳过本轮')
+            ctaWarn('[mantis] 现货 1m K线为空(行情断流?), 跳过本轮')
             return
         if self.state != 'READY':
             return  # await 期间 1s 盯盘可能已改状态
@@ -310,7 +310,7 @@ class main(contractCTA, testTrade):
         self.cvd.apply(df1m, useTa=True)
         sDf1m = self._dropForming1m(toFrame(self.cvd.calculateTa(spot1m)))
         if sDf1m.empty:
-            warn('[mantis] 现货 1m 已收盘 K线不足, 跳过本轮')
+            ctaWarn('[mantis] 现货 1m 已收盘 K线不足, 跳过本轮')
             return
 
         trigger = self._trigger(df1m, [p for p in self.playbooks if p.poi.key == self.activePoiKey])
@@ -318,19 +318,19 @@ class main(contractCTA, testTrade):
             return
         plan = trigger.plan
         if self.cascadeSide and self.cascadeSide != plan.side:
-            log(f"[mantis SKIP] {plan.planId} 级联反向 cascade={self.cascadeSide}")
+            ctaLog(f"[mantis SKIP] {plan.planId} 级联反向 cascade={self.cascadeSide}")
             return
         flow1m = makeFlow(df1m, sDf1m, lastValue(self.df5m, 'delta_oi_5m'))
         if not flowOk(plan.side, plan.mode, flow1m, pMin=0.15, needOi=False):
-            log(f"[mantis SKIP] {plan.planId} 资金流不配合 pImb={flow1m.pImb:.2f} sImb={flow1m.sImb:.2f}")
+            ctaLog(f"[mantis SKIP] {plan.planId} 资金流不配合 pImb={flow1m.pImb:.2f} sImb={flow1m.sImb:.2f}")
             return
         score, parts = calcScore(trigger, {'perp1m': df1m.iloc[-1], 'spot1m': sDf1m.iloc[-1],
                                            'perp5m': self.df5m.iloc[-1]})
-        log(triggerText(plan, trigger.subtype, df1m.iloc[-1], df1m.iloc[-2], score, parts))
+        ctaLog(triggerText(plan, trigger.subtype, df1m.iloc[-1], df1m.iloc[-2], score, parts))
         now = time.time()
         if score < self.MIN_SCORE:
             self.lowConfSince = self.lowConfSince or now
-            log(f"[mantis WEAK] {plan.planId} 得分{score:.2f} < {self.MIN_SCORE:.2f} "
+            ctaLog(f"[mantis WEAK] {plan.planId} 得分{score:.2f} < {self.MIN_SCORE:.2f} "
                 f"已等={(now - self.lowConfSince) / 60:.0f}min")
             if now - self.lowConfSince >= self.LOW_CONF_WAIT:
                 self._retirePoi(plan.poi, f'低分 {score:.2f} 反复触碰')
@@ -342,7 +342,7 @@ class main(contractCTA, testTrade):
         self._feedPaper(entry)
         order = self.openByRisk(orderPlan(plan.side, entry, stop, plan.stages[0].price, plan.riskMult))
         if order is None:
-            log(f"[mantis BLOCK] {plan.planId} 风控拦截: {self.blockReason} entry={entry:.2f} "
+            ctaLog(f"[mantis BLOCK] {plan.planId} 风控拦截: {self.blockReason} entry={entry:.2f} "
                 f"stop={stop:.2f} tp1={plan.stages[0].price:.2f}")
             return
         self.holding = HoldingPos(plan, entry, stop, order['riskUnit'], now,
@@ -354,7 +354,7 @@ class main(contractCTA, testTrade):
                                   entryDOi=(self.flow1h.dOi if self.flow1h else 0.0))
         self.state = 'HOLDING'
         self.lowConfSince = 0.0
-        log(openText(plan, entry, stop, order, score))
+        ctaLog(openText(plan, entry, stop, order, score))
         self._retirePoi(plan.poi, '已触发消费')   # 该位消费掉, 避免同位置反复开仓
 
     def _trigger(self, df1m: pd.DataFrame, plans: list[Playbook]) -> Trigger | None:
@@ -472,7 +472,7 @@ class main(contractCTA, testTrade):
         self.readySince, self.lowConfSince = time.time(), 0.0
         self.readyFrom = 'above' if price >= zone.mid else 'below'
         plans = [plan.planId for plan in self.playbooks if plan.poi.key == zone.key]
-        log(f"[就位] {zoneText(zone)} price={price:.1f} 距{(zone.mid - price) / price:+.2%} 剧本={plans}")
+        ctaLog(f"[就位] {zoneText(zone)} price={price:.1f} 距{(zone.mid - price) / price:+.2%} 剧本={plans}")
 
     def _scanReady(self, price: float) -> None:
         'READY: 从区间内走开=保留; 穿过远端=突破(有 BREAK 计划时不丢位, 回踩再武装) / 超时钝化'
@@ -495,7 +495,7 @@ class main(contractCTA, testTrade):
             self._toIdle()
             return
         if (time.time() - self.readySince) >= self.READY_TIMEOUT:
-            log(f"[钝化] {zoneText(zone)} 停留{(time.time() - self.readySince) / 60:.0f}min 无信号")
+            ctaLog(f"[钝化] {zoneText(zone)} 停留{(time.time() - self.readySince) / 60:.0f}min 无信号")
             self._retirePoi(zone, '钝化')
             self._toIdle()
 
@@ -517,7 +517,7 @@ class main(contractCTA, testTrade):
                 added.append(nxt)
         if not added:
             return
-        log(f"[mantis 扩展] price={price:.1f} 盘中破位 追加 {[zoneText(z) for z in added]} "
+        ctaLog(f"[mantis 扩展] price={price:.1f} 盘中破位 追加 {[zoneText(z) for z in added]} "
             f"原{len(self.pois) - len(added)}个位保留")
         self.dirty = True
         self._tryCompile()
@@ -571,7 +571,7 @@ class main(contractCTA, testTrade):
         be = pos.entryPrice + pad if isLong else pos.entryPrice - pad
         self._moveStop(pos, pos.stages[pos.stage - 1] if pos.stage else be)
         fill = self._lastFill() or price
-        log(f"[止盈] 阶段{pos.stage + 1}/{len(pos.stages)} {side} "
+        ctaLog(f"[止盈] 阶段{pos.stage + 1}/{len(pos.stages)} {side} "
             f"开{pos.entryPrice:.1f}→平{fill:.1f} 平50% 本笔{realized:+.1f}U "
             f"止损→{pos.stopPrice:.1f} R={r:+.2f}")
         pos.stage += 1
@@ -605,7 +605,7 @@ class main(contractCTA, testTrade):
     def _retirePoi(self, poi: PoiZone, reason: str) -> None:
         '本地丢弃该位(按价格区间记, 新快照发布前不再武装)'
         self.droppedPois.append((poi.low, poi.high, time.time()))
-        log(f"[mantis DROP] {zoneText(poi)} 原因={reason}")
+        ctaLog(f"[mantis DROP] {zoneText(poi)} 原因={reason}")
 
     @staticmethod
     def _netPnl(pos: HoldingPos, price: float) -> float:
@@ -618,7 +618,7 @@ class main(contractCTA, testTrade):
         pnl = pos.realized or self._netPnl(pos, price)
         fill = self._lastFill() or price
         self.onTradeClosed(pnl < 0)
-        log(closeText(reason, pos, fill, pos.rMult(fill), pnl, time.time() - pos.openedAt))
+        ctaLog(closeText(reason, pos, fill, pos.rMult(fill), pnl, time.time() - pos.openedAt))
         self.holding = None
         self._toIdle()
 

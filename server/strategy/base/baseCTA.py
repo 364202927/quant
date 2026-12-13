@@ -1,8 +1,7 @@
-from server.utils import pdData, require, err, warn, info, log, spot, swapU, swapC, futureU, futureC, getRootName, slit, str2time,openWeb
+from server.utils import pdData, require, err, warn, info, log, ctaLog, ctaInfo, ctaWarn, ctaErr, spot, swapU, swapC, futureU, futureC, getRootName, slit, str2time,openWeb
 from server.market import kLong, kShort, kSwap, kFuture, kDelivery, kSpot, kBuy, kSell
 from server.core.task import taskHandle
 kIndicatorsFile = 'server.indicators.'
-# todo:定时器暂时没测试
 
 class baseCTA(taskHandle):
     "交易基类"

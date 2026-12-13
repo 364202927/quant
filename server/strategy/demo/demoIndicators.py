@@ -11,7 +11,7 @@ class demoIndicators(testCTA):
     async def load(self) -> None:
         self.regTime("2s", "10s")
         self.pause()
-        log("~~~~~~demoIndicators~~~~~~~~~")
+        ctaLog("~~~~~~demoIndicators~~~~~~~~~")
         # self._kLinePd = pdData()
         # self._kLinePd.readFile('binance_BTCUSDT.pkl')
 

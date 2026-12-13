@@ -1,20 +1,14 @@
 import asyncio
 import traceback
 from server.core.task import task
-from server.core.timerMsg import timerMgr
 from server.utils import require, path2File, log, evtConnect,switchFn, g_config, kEvt_Engine
-
-
-# kStrategyFile = 'server.strategy.'
 kStrategyFile2 = 'server/strategy/'
-
 
 class engine:
     "量化引擎"
 
     def __init__(self):
         self.__taskMgr = {}
-        self.__timeMgr = timerMgr()
         evtConnect(kEvt_Engine, self)
 
     def task(self, strategyName):
@@ -64,45 +58,6 @@ class engine:
     # def is_running(self) -> bool:
     #     """检查运行状态"""
     #     return self.__is_running
-
-    # async def run_async(self):
-    #     """异步运行主循环，支持外部停止控制"""
-    #     # self.__is_running = True
-    #     try:
-    #         while not self.__stop_event.is_set():
-    #             await self.__timeMgr.run()
-    #     except Exception as e:
-    #         log(f"主循环异常: {e}")
-    #         raise
-        # finally:
-        #     self.__is_running = False
-
-    # async def stop(self):
-    #     """停止运行"""
-    #     self.__stop_event.set()
-
-    async def run(self):
-        # 单次迭代异常隔离: 策略回调抛异常不能让整个定时器静默死亡
-        # (否则表现为"定时器停摆,web/cli照常响应,外部完全看不出来")
-        while True:
-            try:
-                await self.__timeMgr.run()
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                log(f"[engine] 定时器迭代异常: {e}")
-
-    # def run(self, count=True):
-    #     """兼容旧版本的同步运行接口"""
-    #     async def async_loop():
-    #         await self.__timeMgr.run()
-    #     if not count:
-    #         asyncio.run(async_loop())
-    #         exit()
-    #     try:
-    #         asyncio.run(self.run_async())
-    #     except KeyboardInterrupt:
-    #         log("用户中断，正在退出...")
 
     # 创建一个任务
     async def _newTask(self, tabStrategy: list[str]) -> None:

@@ -3,7 +3,7 @@ import time
 from dataclasses import dataclass
 from server.strategy.base.baseCTA import *
 from server.market import eMarketId, kMaxMarginUse, kMaxStopPct, kMinStopPct, kPm
-from server.utils import evtReturn, kEvt_Market
+from server.utils import ctaWarn, evtReturn, kEvt_Market
 from server.utils.science import kMarginRatio
 
 # 风险风格表: 整组参数, 子类改 RISK_STYLE 或 setRiskStyle 切换, 下单时可临时指定
@@ -29,7 +29,6 @@ class orderPlan:
     tp1: float
     riskMult: float = 1.0
     style: str = ''     # 临时风险风格, 空则用当前默认
-
 
 class contractCTA(baseCTA):
     '合约实盘策略父类: 风险风格(仓位/杠杆/连亏) + 以损定仓 + 下单闸门, 下单委托 realTrade'
@@ -71,7 +70,7 @@ class contractCTA(baseCTA):
         params['maxStopPct'] = min(float(params['maxStopPct']), kMaxStopPct,
                                    kMaxMarginUse / params['leverage'])
         if params['minStopPct'] >= params['maxStopPct']:
-            warn(f'[{self.name()}] 止损区间异常: {params["minStopPct"]:.4%}~{params["maxStopPct"]:.4%}')
+            ctaWarn(f'[{self.name()}] 止损区间异常: {params["minStopPct"]:.4%}~{params["maxStopPct"]:.4%}')
             params['minStopPct'] = params['maxStopPct'] / 2
         return params
 
@@ -137,11 +136,11 @@ class contractCTA(baseCTA):
         '下单参数包(仓位/杠杆/止损): 冷却与账户熔断在这里拦, 被拦返回 None(原因见 blockReason)'
         self.blockReason = ''
         if self.isSleeping():
-            warn(f'[{self.name()}] 连亏冷却中, 剩余 {self.sleepRemain / 60:.0f}min')
+            ctaWarn(f'[{self.name()}] 连亏冷却中, 剩余 {self.sleepRemain / 60:.0f}min')
             return self._block(f'连亏冷却中, 剩余{self.sleepRemain / 60:.0f}min')
         allowed, reason = self.riskGate()
         if not allowed:
-            warn(f'[{self.name()}] 账户熔断拦截: {reason}')
+            ctaWarn(f'[{self.name()}] 账户熔断拦截: {reason}')
             return self._block(f'账户熔断: {reason}')
         params = self._riskParams(plan.style)
         sizing = self.calcSizing(plan, params)
@@ -183,7 +182,7 @@ class contractCTA(baseCTA):
         self.sleepUntil = time.time() + self.cooldownSec
         self.lossStreak = 0
         self.halfRiskNext = self.halfRiskOnResume
-        warn(f'[{self.name()}] 连亏 {self.maxLossStreak} 笔触发冷却 {self.cooldownSec / 3600:.1f}h, '
+        ctaWarn(f'[{self.name()}] 连亏 {self.maxLossStreak} 笔触发冷却 {self.cooldownSec / 3600:.1f}h, '
              f'复出半仓={self.halfRiskNext}')
 
     def riskSnapshot(self) -> dict:

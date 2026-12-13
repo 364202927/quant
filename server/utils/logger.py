@@ -1,12 +1,14 @@
 import sys,os,pprint,json,threading
-from server.utils import kLog,kInfo,kError,kWarn
-from server.utils.fileConfig import g_config,kLogBufType
-from server.utils.common import str2time
+from server.utils import kLog,kInfo,kError,kWarn,kEvt_Notify
+from server.utils.fileConfig import g_config,kLogBufType,kCtaLogType
+from server.utils.common import str2time,evtFire
 
 _logLock = threading.RLock()
 
 #所有级别统一用触发时间做前缀; 如需改回 类+调用位置 前缀, 恢复下方注释块
-def _logBase(tag: str, *args) -> None:
+#bufTypes: 写入哪些buffer; 系统日志只写logBuffer, 策略日志只写ctaLogBuffer
+#notify: 为True时把本次消息经 kEvt_Notify 推给全部已激活的第三方通知
+def _logBase(tag: str, *args, bufTypes: tuple[str, ...] = (kLogBufType,), notify: bool = False) -> None:
     des = '[' + str2time('strNow') + ']' 
     # if tag == kLog:
     #     try:
@@ -21,21 +23,37 @@ def _logBase(tag: str, *args) -> None:
     fullMessage = des + message
     with _logLock:
         # print("~~~~log~~~~~~",g_config.external('console')['enable'])
-        g_config.get(kLogBufType).push(msg=fullMessage, tags=tag)
+        for bufType in bufTypes:
+            g_config.get(bufType).push(msg=fullMessage, tags=tag)
+        # 在锁内派发, 保证多线程写日志时通知顺序与buffer一致
+        if notify:
+            evtFire(kEvt_Notify, tag, fullMessage)
         toConsole = g_config.external('console')['enable'] == False
     # print 必须在锁外: 终端被选中/管道阻塞时 print 会一直阻塞, 持锁阻塞会把所有写日志的线程一起拖死
     if toConsole:
         print(fullMessage, flush=True)
 
-def log(*msgs) -> None:
-    _logBase(kLog, *msgs)
-def info(*msgs) -> None:
-    _logBase(kInfo, *msgs)
-def warn(*msgs) -> None:
-    _logBase(kWarn, *msgs)
-def err(*msgs) -> None:
-    _logBase(kError, *msgs)
-def logFormat(value) -> None:
-    _logBase(kLog, "\n", pprint.pformat(value))
-def logJson(value) -> None:
-    _logBase(kLog, "\n", json.dumps(value, indent=4, ensure_ascii=False))
+def log(*msgs, notify: bool = False) -> None:
+    _logBase(kLog, *msgs, notify=notify)
+def info(*msgs, notify: bool = False) -> None:
+    _logBase(kInfo, *msgs, notify=notify)
+def warn(*msgs, notify: bool = False) -> None:
+    _logBase(kWarn, *msgs, notify=notify)
+def err(*msgs, notify: bool = False) -> None:
+    _logBase(kError, *msgs, notify=notify)
+def logFormat(value, notify: bool = False) -> None:
+    _logBase(kLog, "\n", pprint.pformat(value), notify=notify)
+def logJson(value, notify: bool = False) -> None:
+    _logBase(kLog, "\n", json.dumps(value, indent=4, ensure_ascii=False), notify=notify)
+
+# 策略专用日志: 只进ctaLogBuffer; both=True 同时写logBuffer, 给需要系统可见的场景用
+def _ctaBufs(both: bool) -> tuple[str, ...]:
+    return (kCtaLogType, kLogBufType) if both else (kCtaLogType,)
+def ctaLog(*msgs, both: bool = False, notify: bool = False) -> None:
+    _logBase(kLog, *msgs, bufTypes=_ctaBufs(both), notify=notify)
+def ctaInfo(*msgs, both: bool = False, notify: bool = False) -> None:
+    _logBase(kInfo, *msgs, bufTypes=_ctaBufs(both), notify=notify)
+def ctaWarn(*msgs, both: bool = False, notify: bool = False) -> None:
+    _logBase(kWarn, *msgs, bufTypes=_ctaBufs(both), notify=notify)
+def ctaErr(*msgs, both: bool = False, notify: bool = False) -> None:
+    _logBase(kError, *msgs, bufTypes=_ctaBufs(both), notify=notify)

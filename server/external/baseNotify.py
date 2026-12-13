@@ -1,10 +1,8 @@
-"""通知模块基类 - 提供共享的 HTTP session 管理"""
 import asyncio
 import aiohttp
 from server.utils.decoratorTool import extInterface
-#todo:不要了
 
-class BaseNotify(extInterface):
+class baseNotify(extInterface):
     """通知服务基类，封装 aiohttp session 管理"""
 
     def __init__(self):

@@ -3,11 +3,11 @@ import time
 import hmac
 import hashlib
 import base64
-from server.external.baseNotify import BaseNotify
+from server.external.baseNotify import baseNotify
 from server.utils.fileConfig import g_config
 
 
-class feishu(BaseNotify):
+class feishu(baseNotify):
     """飞书 Webhook 通知服务"""
 
     def __init__(self):

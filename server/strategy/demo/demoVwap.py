@@ -24,7 +24,7 @@ class demoVwap(testCTA, testTrade):
                 "vwap": "volume.vwap",
                 "backTest": "other.backTest"})
         self.backTest.delimit(principal=self.PRINCIPAL)
-        log("~~~~init demoVwap~~~~~~~~")
+        ctaLog("~~~~init demoVwap~~~~~~~~")
         self._loadFile(self.SYMBOL, "1h", ["2024-01-01 00:00:00", "2025-01-01 00:00:00"])
         
         self._bf = None

@@ -6,6 +6,9 @@ from server.market.gateway import gateway
 from server.market.oms import oms
 from server.market.risk.preTrade import preTrade
 from server.market.risk.circuitBreaker import circuitBreaker
+from server.market.storage.storageCenter import storageCenter
+from server.market.storage.storageOrders import storageOrders
+from server.market.storage.subscribe import storageSubscribe
 from server.utils.decoratorTool import extInterface
 
 class marketMgr(extInterface):
@@ -20,11 +23,16 @@ class marketMgr(extInterface):
         self.__preTrade = preTrade()
         self.__circuitBreaker = circuitBreaker(self.get)
         self.ready = asyncio.Event()   # 所有交易所 wsReady 后置位,供 launcher 延迟 task init 使用
+        # 缓存模块必须先建: initExchange 里 fire 的 balance/positions 事件要由它们接住
+        self.__center = storageCenter()   # 账号缓存
+        self.__orders = storageOrders()   # 订单更新/任务订单缓存
         self.initExchange()
         # oms 的本地余额快照来自 initExchange 里 fire 的 balance 事件,构造顺序不能颠倒
         self.__oms = oms(self.get)
         self.__gateways = {name: gateway(ex, name, self.__preTrade, self.__oms)
                            for name, ex in self.__exchangeMgr.items()}
+        self.__subscribe = storageSubscribe()   # 行情订阅/数据缓存
+        self.__subscribe.setMarket(self.__exchangeMgr)
         evtConnect(kEvt_Market, self)
 
     # ── 交易所初始化 ──
@@ -107,8 +115,16 @@ class marketMgr(extInterface):
         self.ready.set()
         await asyncio.gather(*self.__exTasks, *self.__gwTasks, self.__cbTask)
 
-    # ── 停机: 先排空在途订单再关WS,顺序不能颠倒(否则未提交的订单直接丢失) ──
+    # ── 停机: 先关行情WS, 再排空在途订单, 最后强制落盘, 顺序不能颠倒(否则未提交的订单直接丢失) ──
     async def shutdown(self, timeout: float = 10.0) -> None:
+        try:
+            await self.__subscribe.shutdown()
+            await self._drainOrders(timeout)
+        finally:
+            self.__orders.flush()
+            self.__center.flush()
+
+    async def _drainOrders(self, timeout: float) -> None:
         if not self.__exchangeMgr:
             return
         for gw in self.__gateways.values():

@@ -1,11 +1,11 @@
 """Telegram 通知模块"""
 import asyncio
-from server.external.baseNotify import BaseNotify
+from server.external.baseNotify import baseNotify
 from server.utils.fileConfig import g_config
 from server.utils import  kEvt_Web
 
 
-class telegram(BaseNotify):
+class telegram(baseNotify):
     """Telegram Bot 通知服务"""
 
     def __init__(self):

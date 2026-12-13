@@ -1,20 +1,13 @@
 import asyncio, signal,traceback
 from server.core.engine import engine
+from server.core.timerMsg import timerMgr
 from server.utils import g_config,log,kOpenMarket,spawnTask
-from server.external import web, cli, msgHandler#, telegram, feishu
+from server.external.thirdParty.webPort import web
+from server.external.thirdParty.cli import cli
+from server.external.msgHandler import msgHandler
+from server.external.notifyMgr import notifyMgr
 from server.market import marketMgr
-from server.market.storage.storageCenter import storageCenter
-from server.market.storage.storageOrders import storageOrders
-from server.market.storage.subscribe import storageSubscribe
 from server.utils.watchdog import watchdog
-
-# 模块类型映射表
-_MODULE_FACTORY: dict[str, type] = {
-    'web': web,
-    'console': cli,
-    # 'tg': telegram,
-    # 'feishu': feishu,
-}
 
 kWsReadyTimeout = 30  # 等待交易所WS全部就绪的超时秒数,超时后放行避免单个交易所拖死全部策略启动
 kRestartDelay = 1.0   # 模块崩溃后的初始重启延迟(秒),指数退避,上限60s
@@ -25,41 +18,31 @@ class launcher:
 
     def __init__(self):
         self.__modules: list = []
-        self.__engine: engine = None        #策略任务
-        self.__msgHandler:msgHandler = None #消息转换
-        self.__marketMgr: marketMgr = None   #交易所(内部持有oms/gateway下单流水线)
-        self.__center = None                #账号缓存
-        self.__subscribe = None             #交易所 更新/数据缓存
-        self.__orders = None                #订单更新/任务订单缓存
-
         self.__pendingProject: str | None = None  #待加载的测试任务
         self.__pendingStartFile: bool = False     #是否待按start.json加载任务
         self.__stopping = asyncio.Event()
         self.__moduleTasks: list[asyncio.Task] = []
+        self.__marketMgr: marketMgr | None = None   #无交易所配置时保持None
         #
         self._initModules()
 
     def _initModules(self) -> None:
-        self.__msgHandler = msgHandler()
-        self.__engine = engine()
-        self.__modules.append(self.__engine)
+        self.__msgHandler = msgHandler()    #消息转换
+        self.__engine = engine()            #策略任务
+        self.__modules.append(timerMgr())   #时间调度器: 独立模块,崩溃由_supervise重启
         self.__modules.append(watchdog())
+        self.__modules.append(notifyMgr())    # 通知管理器: 订阅 kEvt_Notify, 按配置建渠道
 
         # 根据配置启用三方模块
         config = g_config.external()
-        for key, cls in _MODULE_FACTORY.items():
+        for key, cls in {'web': web, 'console': cli}.items():
             module_config = config.get(key, {})
             if module_config.get('enable'):
                 self.__modules.append(cls())
-        # 交易所模块
+        # 交易所模块(账号/订单/行情缓存在 marketMgr 内部创建)
         if kOpenMarket and g_config.marketsApi():
-            self.__center = storageCenter()
-            self.__orders = storageOrders()
-            self.__marketMgr = marketMgr()
+            self.__marketMgr = marketMgr()          #交易所(内部持有oms/gateway下单流水线)
             self.__modules.append(self.__marketMgr)
-            #k线数据订阅每5分钟触发数据更新
-            self.__subscribe = storageSubscribe()
-            self.__subscribe.setMarket(self.__marketMgr.get())
         log("Launcher初始化完成")#,self.__modules)
 
     def run(self) -> None:
@@ -109,14 +92,9 @@ class launcher:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60)
 
-    # 停机序列: 先排空在途订单再关WS,最后强制落盘,顺序不能颠倒
+    # 停机序列由各模块自理(行情WS -> 排空订单 -> 落盘), launcher只负责统一广播停止
     async def _shutdown(self) -> None:
         self.__stopping.set()
-        if self.__subscribe:
-            try:
-                await self.__subscribe.shutdown()
-            except Exception as e:
-                log(f"[launcher] K线订阅停机异常: {e}")
         if self.__marketMgr:
             try:
                 await self.__marketMgr.shutdown(kShutdownTimeout)
@@ -127,10 +105,6 @@ class launcher:
                 t.cancel()
         if self.__moduleTasks:
             await asyncio.gather(*self.__moduleTasks, return_exceptions=True)
-        if self.__orders:
-            self.__orders.flush()
-        if self.__center:
-            self.__center.flush()
         log("[launcher] 已停机")
 
     # 等交易所WS全部连接就绪(marketMgr.ready)后再加载任务(触发task.load/init());没有交易所模块时立即加载

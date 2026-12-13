@@ -24,12 +24,10 @@ kEvt_GetTime = 'evtGetTime'     # 任务时间触发
 kEvt_Web = 'evtWeb'             #发送和网络通讯相关的参数
 kEvt_Market = 'evtMarket'       #交易所相关
 kEvt_Engine = 'evtEngine'       #调用task的方法
+kEvt_Notify = 'evtNotify'       #日志通知: logger notify=True 时发到notifyMgr
 
 #log
 kLog,kError,kInfo,kWarn = 'log','err','info','warn'
-
-# 交易所功能是否开启 todo:这里要换个位置
-kOpenMarket = True
 
 # 导出常用工具函数和类
 from server.utils.recordBuffer import recordBuffer
@@ -37,7 +35,7 @@ from server.utils.fileConfig import g_config
 from server.utils.pdData import pdData
 from server.utils.science import inRange, binanceTimestamp, time2ID,division
 from server.utils.decoratorTool import singleton, extInterface
-from server.utils.logger import log,info,warn,err,logJson,logFormat
+from server.utils.logger import log,info,warn,err,logJson,logFormat,ctaLog,ctaInfo,ctaWarn,ctaErr
 from server.utils.common import (
     generateId,
     spot,
@@ -82,6 +80,7 @@ from server.utils.common import (
     threadCall,
     spawnTask,
     kQueueMinSec,
+    kOpenMarket,
 )
 
 __all__ = [
@@ -93,6 +92,10 @@ __all__ = [
     'err',
     'logFormat',
     'logJson',
+    'ctaLog',
+    'ctaInfo',
+    'ctaWarn',
+    'ctaErr',
     'spot',
     'swapU',
     'swapC',
@@ -133,6 +136,7 @@ __all__ = [
     'threadCall',
     'spawnTask',
     'kQueueMinSec',
+    'kOpenMarket',
     # fileConfig
     'g_config',
     # pdData
@@ -152,5 +156,6 @@ __all__ = [
     'kEvt_Web',
     'kEvt_Market',
     'kEvt_Engine',
+    'kEvt_Notify',
     'eSampleTs',
 ]

@@ -4,7 +4,7 @@ from server.indicators.baseIndicators import lastValue, toFrame
 from server.indicators.trend.poi import PoiZone
 from server.market import eMarketId
 from server.strategy.base.contractCTA import contractCTA
-from server.utils import evtReturn, kEvt_Market, log, spot, swapU, warn
+from server.utils import ctaLog, ctaWarn, evtReturn, kEvt_Market, spot, swapU
 
 # 更新组: 触发周期 -> 本次要重新提取的 K线周期
 kGroups = {'1d': ('1W', '1D'), '4h': ('4h',), '1h': ('1h',)}
@@ -90,7 +90,7 @@ class poiSentinel(contractCTA):
         for tf in kGroups[key]:
             pdObj = await self.kLine.getLocal(self.perpSym, timeFrame=tf, days=kFetch[tf])
             if pdObj.size() < kMinBars[tf]:
-                warn(f'[poiSentinel] {tf} K线不足: {pdObj.size()}<{kMinBars[tf]}, 跳过本轮')
+                ctaWarn(f'[poiSentinel] {tf} K线不足: {pdObj.size()}<{kMinBars[tf]}, 跳过本轮')
                 return
             frame = toFrame(pdObj.getIndicators(self.atr, self.ms))
             frames[tf] = frame
@@ -111,7 +111,7 @@ class poiSentinel(contractCTA):
             await self.kLine.refresh(self.spotSym)
             spot1d = await self.kLine.getLocal(self.spotSym, timeFrame='1D', days=120, withFlow=True)
             if spot1d.empty():
-                warn('[poiSentinel] 现货 1D K线为空, 跳过宏观更新')
+                ctaWarn('[poiSentinel] 现货 1D K线为空, 跳过宏观更新')
                 return
             slope = lastValue(toFrame(self.cvd.calculateTa(spot1d)), 'cvd_slope')
             self._macro = next((name for name, hit in (
@@ -127,9 +127,9 @@ class poiSentinel(contractCTA):
             if pdFund is not None and not pdFund.empty():
                 self._funding = lastValue(toFrame(self.funding.calculateTa(pdFund)), 'funding_pct')
             else:
-                warn('[poiSentinel] 资金费率数据为空, 沿用上一值')
+                ctaWarn('[poiSentinel] 资金费率数据为空, 沿用上一值')
         except Exception as exception:
-            warn(f'[poiSentinel] 资金费率更新失败, 沿用上一值: {exception}')
+            ctaWarn(f'[poiSentinel] 资金费率更新失败, 沿用上一值: {exception}')
 
         if len(self._levels) < len(kTfs):
             return
@@ -220,13 +220,13 @@ class poiSentinel(contractCTA):
 
     def _log(self, price: float, supports: tuple[PoiZone, ...], resistances: tuple[PoiZone, ...]) -> None:
         atr1h = self._atr.get('1h', 0.0)
-        log(f"[POI rev{self._rev}] price={price:.1f} ATR1h={atr1h:.0f} ATR4h={self._atr.get('4h', 0.0):.0f} "
+        ctaLog(f"[POI rev{self._rev}] price={price:.1f} ATR1h={atr1h:.0f} ATR4h={self._atr.get('4h', 0.0):.0f} "
             f"macro={self._macro} trend4h={self._trend4h} funding={self._funding:.2f} "
             f"VP={self._vp[0]:.0f}/{self._vp[1]:.0f}/{self._vp[2]:.0f}")
         for tag, zones in (('阻力', resistances), ('支撑', supports)):
             for i, zone in enumerate(zones):
                 flip = ' 翻' if zone.side != ('S' if zone.kind == 'L' else 'R') else ''
-                log(f"  {tag}{'*' if i == 0 else ' '} {zone.side}[{zone.tf}] "
+                ctaLog(f"  {tag}{'*' if i == 0 else ' '} {zone.side}[{zone.tf}] "
                     f"{zone.low:.1f}~{zone.high:.1f} 中{zone.mid:.1f} 触{zone.touches} w{zone.weight:g} "
                     f"{'新' if zone.state == 'fresh' else '破'}{flip} 距{(zone.mid - price) / price:+.2%}")
 

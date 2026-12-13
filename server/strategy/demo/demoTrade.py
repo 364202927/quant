@@ -1,6 +1,6 @@
 from server.strategy.base.contractCTA import *
 from server.strategy.base.realTrade import *
-from server.utils import log
+from server.utils import ctaLog
 
 #todo稳定后,简化下单链路,只打印必须得,try要改
 
@@ -44,7 +44,7 @@ class demoTrade(contractCTA, realTrade):
         if self.bInit: 
             return
         if self._testStep == 0:
-            log("~~~~~~test初始化完成~~~~~~~~")
+            ctaLog("~~~~~~test初始化完成~~~~~~~~")
         #现货
         if self._testStep == 0:
             self.buy('DOGE/USDT', totelPrice = 1)                           #市价买入1u,如totelPrice少于最少下单按最少下单
@@ -78,5 +78,5 @@ class demoTrade(contractCTA, realTrade):
             # self.closePos(futureU('ETH/USDT', timeIndex = 1),dir=kShort)
             self.bInit = True
         
-        log("~~~Step~~~~",self._testStep)
+        ctaLog("~~~Step~~~~",self._testStep)
         self._testStep += 1
