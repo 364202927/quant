@@ -18,6 +18,10 @@ class baseCTA(taskHandle):
     # 初始化
     def init(self): pass
 
+    # 数据查询入口: 子类覆盖实现, 默认不支持
+    # payload: {items: [...], args: {...}} -> {item: {ok, ts, data}}
+    async def query(self, payload: dict): pass
+
     # 接收时间回调
     # def stopProcess(self) 任务被设为停止时，只会触发停止回调
     # def process(tabId, timeKey) 在所有时间前调用,retrun true后续不再触发其余时间回调

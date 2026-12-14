@@ -27,20 +27,26 @@ class engine:
                 taskList.append(name)
         return taskList
 
+    def getTasks(self):
+        '全部已加载任务(含暂停)的状态快照, 供数据聚合层读取'
+        return [{'className': objTask.get('className'), 'active': objTask.get('active'),
+                 'tacticsTime': objTask.get('tacticsTime'), 'info': objTask.get('info')}
+                for objTask in self.__taskMgr.values()]
+
     def evtProcess(self, key, *args):
-        def _callFn(taskName, fnName):
+        def _callFn(taskName, fnName, *fnArgs):
             if taskName == 'main':
                 fn = getattr(self, fnName)
                 if fn:
-                    return fn()
+                    return fn(*fnArgs)
             object = self.__taskMgr.get(taskName)
             if not object:
                 return {}
-            return object.method(fnName)
+            return object.method(fnName, *fnArgs)
         print('~~~~engine:call~~',args)
         if not args:
             return None
-        return _callFn(args[0],args[1])
+        return _callFn(*args)
 
     async def get_task_status(self, task_name: str):
         """获取单个任务状态"""

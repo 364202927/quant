@@ -1,6 +1,7 @@
 {
   "monitor": [
-    "poiSentinel"
+    "poiSentinel",
+    "monitorCenter"
   ],
   "mantis": [
     "mantisCTA"

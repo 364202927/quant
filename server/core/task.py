@@ -89,10 +89,10 @@ class task:
         self.isActive = True
 
     # taskHandle fn触发
-    def method(self, fnName):
+    def method(self, fnName, *args):
         fn = getattr(self.__handle, fnName, None)
         if callable(fn):
-            return fn()
+            return fn(*args)
 
     # 只有第一次激活时注册时间事件
     def _register(self):
