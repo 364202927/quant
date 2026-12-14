@@ -12,8 +12,10 @@ import {
 } from "vue";
 import * as echarts from "echarts";
 import LightweightChart from "../../utils/LightweightChart.vue";
-import { eMsg, type CandlestickData } from "../../types";
+import { eMsg, type CandlestickData, type PoiZone } from "../../types";
 import { postMessage } from "../../utils/common";
+import { uiColors } from "../../config/theme";
+import { selectPoiZones, type PoiMode } from "../../utils/poi";
 import {
   barTimeSeconds,
   fixedPeriodSeconds,
@@ -38,6 +40,7 @@ const GRID_MOVE_RATIO = 0.08;
 const LIQ_PRICE_SPAN = 0.04;
 const VISIBLE_DEBOUNCE_MS = 120;
 const OLDER_COOLDOWN_MS = 300;
+const POI_POLL_MS = 60 * 60 * 1000;
 
 interface MarketResponse {
   kLine?: unknown;
@@ -71,10 +74,25 @@ const loadError = ref("");
 const flowHint = ref("");
 const showDepth = ref(true);
 const showLiq = ref(true);
+const POI_MODES: PoiMode[] = ["all", "current", "off"];
+const POI_MODE_LABELS: Record<PoiMode, string> = {
+  all: "全周期POI",
+  current: "当前周期POI",
+  off: "隐藏POI",
+};
+const poiMode = ref<PoiMode>("current");
+function _cyclePoiMode(): void {
+  const next = POI_MODES[(POI_MODES.indexOf(poiMode.value) + 1) % POI_MODES.length];
+  poiMode.value = next ?? "all";
+}
+const poiZones = shallowRef<PoiZone[]>([]);
+const poiCoin = ref("");
 const depthGrid = shallowRef<DepthGrid | null>(null);
 const liqGrid = shallowRef<LiqGrid | null>(null);
 const chartRef = ref<InstanceType<typeof LightweightChart> | null>(null);
 let loadToken = 0;
+let poiToken = 0;
+let poiTimer: number | null = null;
 let latestTimer: number | null = null;
 let latestRetryTimer: number | null = null;
 let lastHeatEnd = 0;
@@ -88,6 +106,19 @@ let lastOlderAt = 0;
 const marketTitle = computed(() => selectedCoin.value || "K线");
 const periodLabel = computed(() =>
   period.value === "1M" ? "month" : period.value,
+);
+const lastPrice = computed(() => allKline.value[allKline.value.length - 1]?.close ?? 0);
+const poiAvailable = computed(
+  () => poiZones.value.length > 0 && poiCoin.value === selectedCoin.value,
+);
+const visiblePoiZones = computed(() =>
+  poiAvailable.value
+    ? selectPoiZones(poiZones.value, {
+        mode: poiMode.value,
+        period: period.value,
+        price: lastPrice.value,
+      })
+    : [],
 );
 const klineSummary = computed(() => {
   if (!selectedCoin.value) return "请选择币种";
@@ -266,6 +297,60 @@ function refreshFlowHint(bars: CandlestickData[]): void {
   flowHint.value = bars.some(hasFlowValue) ? "" : "无 OrderFlow 数据";
 }
 
+function normalizePoiZones(raw: unknown): PoiZone[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const item = entry as Record<string, unknown>;
+    const low = toNumber(item.low);
+    const high = toNumber(item.high);
+    const mid = toNumber(item.mid);
+    const startAt = toNumber(item.startAt) ?? 0;
+    const tf = typeof item.tf === "string" ? item.tf : "";
+    const side = typeof item.side === "string" ? item.side : "";
+    if (low === null || high === null || mid === null || !tf || !side) return [];
+    return [{ low, high, mid, tf, side, startAt }];
+  });
+}
+
+function applyPoiPayload(raw: unknown): void {
+  if (!raw || typeof raw !== "object") {
+    poiZones.value = [];
+    poiCoin.value = "";
+    return;
+  }
+  const payload = raw as Record<string, unknown>;
+  poiCoin.value = typeof payload.coin === "string" ? payload.coin : "";
+  poiZones.value = normalizePoiZones(payload.zones);
+}
+
+async function loadPoi(): Promise<void> {
+  const coin = selectedCoin.value;
+  if (!coin) return;
+  const token = ++poiToken;
+  try {
+    const response = await postMessage(eMsg.ePage_poi);
+    if (token !== poiToken || coin !== selectedCoin.value) return;
+    applyPoiPayload((response.received?.args as { poi?: unknown } | undefined)?.poi);
+  } catch (error) {
+    console.error("POI 加载失败", error);
+  }
+}
+
+function startPoiPoll(): void {
+  stopPoiPoll();
+  poiTimer = window.setInterval(() => {
+    void loadPoi();
+  }, POI_POLL_MS);
+}
+
+function stopPoiPoll(): void {
+  if (poiTimer !== null) {
+    window.clearInterval(poiTimer);
+    poiTimer = null;
+  }
+}
+
 // 显示清算热力时, 让初始价格轴同时容纳可见K线和最近价 ±4% 内的清算档位
 function fitLiqPriceRange(): void {
   const bars = allKline.value;
@@ -413,6 +498,7 @@ async function loadMarket(coin: string): Promise<void> {
   resetGrid();
   loadError.value = "";
   flowHint.value = "";
+  void loadPoi();
   beginBusy("正在加载 K 线…", "最近一年 · 5m 原始数据（首次需补齐历史）");
   try {
     const response = await postMessage(eMsg.ePage_k, coin);
@@ -659,7 +745,7 @@ function initFearGreedChart(): void {
         title: {
           offsetCenter: [0, "32%"],
           fontSize: 11,
-          color: "#9c8d74",
+          color: uiColors.textSoft,
           fontWeight: "normal",
         },
         detail: {
@@ -668,7 +754,7 @@ function initFearGreedChart(): void {
           fontWeight: "bold",
           offsetCenter: [0, "0%"],
           formatter: "{value}",
-          color: "#3a3226",
+          color: uiColors.text,
         },
         data: [{ value: fearGreedValue.value, name: "当前指数" }],
       },
@@ -688,6 +774,7 @@ onMounted(() => {
   window.addEventListener("resize", handleResize);
   void loadCoins();
   startLatestPoll();
+  startPoiPoll();
 });
 
 onActivated(() => {
@@ -696,11 +783,14 @@ onActivated(() => {
     void refreshLatest();
     scheduleGridRefresh();
   }
+  if (selectedCoin.value) void loadPoi();
   startLatestPoll();
+  startPoiPoll();
 });
 
 onDeactivated(() => {
   stopLatestPoll();
+  stopPoiPoll();
   if (gridTimer !== null) {
     window.clearTimeout(gridTimer);
     gridTimer = null;
@@ -709,6 +799,7 @@ onDeactivated(() => {
 
 onUnmounted(() => {
   stopLatestPoll();
+  stopPoiPoll();
   if (visibleTimer !== null) {
     window.clearTimeout(visibleTimer);
     visibleTimer = null;
@@ -820,6 +911,26 @@ onUnmounted(() => {
               >
                 清算热力
               </button>
+              <button
+                type="button"
+                :title="
+                  poiAvailable
+                    ? '切换 POI 显示: 全周期 / 当前周期 / 不显示'
+                    : 'POI 仅支持 BTC/USDT 永续'
+                "
+                :disabled="!poiAvailable"
+                class="rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors"
+                :class="
+                  !poiAvailable
+                    ? 'cursor-not-allowed border-paper-line bg-paper text-ink-faint opacity-50'
+                    : poiMode === 'off'
+                      ? 'border-paper-line bg-paper text-ink-soft hover:bg-paper-soft'
+                      : 'border-indigo-300 bg-indigo-50 text-indigo-700'
+                "
+                @click="_cyclePoiMode"
+              >
+                {{ POI_MODE_LABELS[poiMode] }}
+              </button>
             </div>
           </div>
         </header>
@@ -830,6 +941,7 @@ onUnmounted(() => {
             class="min-h-0 flex-1"
             :data="allKline"
             :auto-price-range="false"
+            :poi-zones="visiblePoiZones"
             stream
             @visible-range="handleVisibleRange"
             fill
@@ -896,7 +1008,7 @@ onUnmounted(() => {
     <!-- 加载遮罩：首次/切币/翻年期间拦截全部点击 -->
     <div
       v-if="isBusy"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-ink/20 backdrop-blur-sm cursor-wait"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm cursor-wait"
     >
       <div
         class="flex flex-col items-center gap-2 rounded-xl border border-paper-line bg-paper-soft px-8 py-6 shadow-2xl"

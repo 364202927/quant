@@ -75,7 +75,7 @@ function buildRamp(stops: readonly Rgb[], steps = 24): string[] {
 }
 
 /** 把任意时间点映射到屏幕 x; bar 桶内线性插值, 桶外按斜率外推 */
-function timeToX(range: BarRange | null, seconds: number): number | null {
+export function timeToX(range: BarRange | null, seconds: number): number | null {
   if (!range) return null;
   const span = range.to - range.from;
   if (span <= 0) return (range.x0 + range.x1) / 2;

@@ -975,8 +975,8 @@ onMounted(() => {
                    active:scale-95
                    disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
             :class="cancelMode
-              ? 'bg-rose-600 hover:bg-rose-700 text-white shadow-sm shadow-rose-200/50'
-              : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm shadow-emerald-200/50'">
+              ? 'bg-rose-600 hover:bg-rose-700 text-paper shadow-sm shadow-rose-200/50'
+              : 'bg-emerald-600 hover:bg-emerald-700 text-paper shadow-sm shadow-emerald-200/50'">
             <svg v-if="cancelMode" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
               <rect x="6" y="6" width="12" height="12" rx="1" />
             </svg>
@@ -1187,7 +1187,7 @@ onMounted(() => {
     </div>
 
     <!-- 回测/取数进行中的遮罩：拦截全部点击，避免加载期间误操作 -->
-    <div v-if="busy" class="fixed inset-0 z-50 flex items-center justify-center bg-ink/20 backdrop-blur-sm cursor-wait">
+    <div v-if="busy" class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm cursor-wait">
       <div class="flex flex-col items-center gap-2 rounded-xl border border-paper-line bg-paper-soft px-8 py-6 shadow-2xl">
         <i class="ri-loader-4-line animate-spin text-2xl text-indigo-600"></i>
         <p class="text-sm font-semibold text-ink">{{ busyTitle }}</p>

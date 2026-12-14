@@ -1,89 +1,96 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import type { LogCategory } from '../types'
+import { logFeed } from '../utils/logFeed'
 
-interface LogEntry {
-  id: number
-  time: string
-  category: string
-  message: string
+type Filter = 'all' | Exclude<LogCategory, 'log'>
+
+const CATEGORIES: { value: Filter; label: string }[] = [
+  { value: 'all', label: '全部' },
+  { value: 'signal', label: '信号' },
+  { value: 'order', label: '订单' },
+  { value: 'error', label: '错误' },
+]
+const CATEGORY_LABEL: Record<LogCategory, string> = {
+  log: '日志',
+  signal: '信号',
+  order: '订单',
+  error: '错误',
 }
-
-const CATEGORIES = ['全部', '系统', '信号', '订单', '盈亏', '错误']
+// 普通日志默认白色, 其余按分类着色
+const CATEGORY_CLASS: Record<LogCategory, string> = {
+  log: 'text-ink',
+  signal: 'text-blue-400',
+  order: 'text-amber-400',
+  error: 'text-rose-400',
+}
 
 const emit = defineEmits<{
   close: []
 }>()
 
-const selectedCategory = ref('全部')
+const { entries } = logFeed
+const selected = ref<Filter>('all')
+const listRef = ref<HTMLDivElement | null>(null)
+let atBottom = true
 
-const logData = ref<LogEntry[]>([
-  { id: 1, time: '2024-01-15 10:30:00', category: '系统', message: '策略启动' },
-  { id: 2, time: '2024-01-15 10:30:05', category: '信号', message: '检测到买入信号 BTC/USDT @ 42500' },
-  { id: 3, time: '2024-01-15 10:30:06', category: '订单', message: '下单成功: BUY 0.1 BTC @ 42500' },
-  { id: 4, time: '2024-01-15 14:20:00', category: '信号', message: '检测到卖出信号 BTC/USDT @ 43200' },
-  { id: 5, time: '2024-01-15 14:20:01', category: '订单', message: '下单成功: SELL 0.1 BTC @ 43200' },
-  { id: 6, time: '2024-01-15 14:20:02', category: '盈亏', message: '平仓盈利: +70 USDT' },
-  { id: 7, time: '2024-01-16 09:15:00', category: '信号', message: '检测到买入信号 BTC/USDT @ 43000' },
-  { id: 8, time: '2024-01-16 09:15:01', category: '订单', message: '下单成功: BUY 0.15 BTC @ 43000' },
-  { id: 9, time: '2024-01-16 16:45:00', category: '信号', message: '止损触发 BTC/USDT @ 42800' },
-  { id: 10, time: '2024-01-16 16:45:01', category: '订单', message: '下单成功: SELL 0.15 BTC @ 42800' },
-  { id: 11, time: '2024-01-16 16:45:02', category: '盈亏', message: '平仓亏损: -30 USDT' },
-  { id: 12, time: '2024-01-16 16:45:03', category: '错误', message: '网络超时，重试中...' },
-  { id: 13, time: '2024-01-16 16:45:10', category: '系统', message: '重连成功' },
-])
+const filtered = computed(() => {
+  return selected.value === 'all'
+    ? entries.value
+    : entries.value.filter((entry) => entry.category === selected.value)
+})
 
-const filtered = computed(() =>
-  selectedCategory.value === '全部'
-    ? logData.value
-    : logData.value.filter(l => l.category === selectedCategory.value)
-)
-
-const categoryClass: Record<string, string> = {
-  '系统': 'text-[#b3a590]',
-  '信号': 'text-[#93b4d6]',
-  '订单': 'text-[#e2bd7a]',
-  '盈亏': 'text-[#8fc4a0]',
-  '错误': 'text-[#e39a8f]',
+function handleScroll(): void {
+  const el = listRef.value
+  if (el) atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40
 }
+
+// 停留在底部时跟随新日志, 上翻查看历史时不被拉回
+watch(() => filtered.value.length, async () => {
+  if (!atBottom) return
+  await nextTick()
+  const el = listRef.value
+  if (el) el.scrollTop = el.scrollHeight
+})
 </script>
 
 <template>
-  <aside class="absolute inset-y-0 right-0 z-20 flex w-72 max-w-[85vw] flex-col border-l border-black/30 bg-[#2f2921] text-[#e9dfcc] shadow-2xl xl:static xl:z-auto">
+  <aside class="absolute inset-y-0 right-0 z-20 flex w-72 max-w-[85vw] flex-col border-l border-paper-line bg-paper-base text-ink shadow-2xl xl:static xl:z-auto">
     <!-- 标题栏 -->
-    <div class="flex h-14 shrink-0 items-center gap-2 border-b border-white/10 px-3">
-      <i class="ri-terminal-box-line text-base text-[#c9a05c]"></i>
-      <span class="text-sm font-medium tracking-wide text-[#f4e9d3]">运行日志</span>
-      <span class="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] text-[#b3a590]">{{ filtered.length }}</span>
+    <div class="flex h-14 shrink-0 items-center gap-2 border-b border-paper-line px-3">
+      <i class="ri-terminal-box-line text-base text-amber-400"></i>
+      <span class="text-sm font-medium tracking-wide text-ink">运行日志</span>
+      <span class="rounded-full bg-paper-deep px-1.5 py-0.5 text-[10px] text-ink-soft">{{ filtered.length }}</span>
       <button @click="emit('close')" title="收起日志"
-        class="ml-auto flex h-7 w-7 items-center justify-center rounded-md text-[#8f816b] transition-colors hover:bg-white/10 hover:text-[#f4e9d3]">
+        class="ml-auto flex h-7 w-7 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-paper-deep hover:text-ink">
         <i class="ri-close-line text-base"></i>
       </button>
     </div>
 
     <!-- 分类筛选 -->
-    <div class="shrink-0 border-b border-white/10 px-3 py-2">
-      <select v-model="selectedCategory"
-        class="w-full rounded-md border border-white/15 bg-[#3a3328] px-2 py-1.5 text-xs text-[#d8ccb5] outline-none transition-colors focus:border-[#c9a05c]">
-        <option v-for="cat in CATEGORIES" :key="cat">{{ cat }}</option>
+    <div class="shrink-0 border-b border-paper-line px-3 py-2">
+      <select v-model="selected"
+        class="w-full rounded-md border border-paper-line bg-paper-deep px-2 py-1.5 text-xs text-ink outline-none transition-colors focus:border-indigo-400">
+        <option v-for="cat in CATEGORIES" :key="cat.value" :value="cat.value">{{ cat.label }}</option>
       </select>
     </div>
 
     <!-- 日志列表 -->
-    <div class="min-h-0 flex-1 overflow-y-auto">
+    <div ref="listRef" class="min-h-0 flex-1 overflow-y-auto" @scroll="handleScroll">
       <div v-for="entry in filtered" :key="entry.id"
-        class="border-b border-white/5 px-3 py-2 transition-colors hover:bg-white/[0.04]">
+        class="border-b border-paper-line/50 px-3 py-2 transition-colors hover:bg-paper-deep/40">
         <div class="mb-0.5 flex items-center justify-between gap-2 text-[10px]">
-          <span :class="categoryClass[entry.category]" class="font-medium">[{{ entry.category }}]</span>
-          <span class="font-mono text-[#7d705d]">{{ entry.time }}</span>
+          <span :class="CATEGORY_CLASS[entry.category]" class="font-medium">[{{ CATEGORY_LABEL[entry.category] }}]</span>
+          <span class="font-mono text-ink-faint">{{ entry.time }}</span>
         </div>
-        <p class="text-xs leading-relaxed text-[#d8ccb5]">{{ entry.message }}</p>
+        <p :class="CATEGORY_CLASS[entry.category]" class="whitespace-pre-wrap break-words text-xs leading-relaxed">{{ entry.message }}</p>
       </div>
-      <p v-if="!filtered.length" class="px-3 py-8 text-center text-xs text-[#7d705d]">暂无日志</p>
+      <p v-if="!filtered.length" class="px-3 py-8 text-center text-xs text-ink-faint">暂无日志</p>
     </div>
 
     <!-- 底部状态 -->
-    <div class="flex shrink-0 items-center justify-between border-t border-white/10 px-3 py-2 text-[10px] text-[#8f816b]">
-      <span>最近 {{ logData.length }} 条记录</span>
+    <div class="flex shrink-0 items-center justify-between border-t border-paper-line px-3 py-2 text-[10px] text-ink-faint">
+      <span>最近 {{ entries.length }} 条记录</span>
       <span class="font-mono">UTC+8</span>
     </div>
   </aside>

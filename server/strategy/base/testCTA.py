@@ -36,7 +36,7 @@ class testCTA(baseCTA):
     # 隔离预知: 重置回测数据并揭示 pf[:startCount]; 之后只由 evtTime 推进, 不在这里步进
     def beginTest(self):
         if self._cursor != -1:
-            ctaWarn("回测运行中, 忽略本次 beginTest")
+            ctaErr("回测运行中, 忽略本次 beginTest")
             return
         if self._pfAll is None or self._pfAll.empty():
             raise ValueError("未加载K线数据, 先调用 _loadFile")

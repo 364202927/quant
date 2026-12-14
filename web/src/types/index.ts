@@ -18,6 +18,30 @@ export interface CandlestickData {
   cvd?: number | null
 }
 
+// POI 位(后端 poiSentinel 快照)
+export interface PoiZone {
+  low: number
+  high: number
+  mid: number
+  tf: string
+  side: string
+  startAt: number
+  weight?: number
+  kind?: string
+  state?: string
+  touches?: number
+}
+
+// 策略日志分类: 普通/信号/订单/错误
+export type LogCategory = 'log' | 'signal' | 'order' | 'error'
+
+export interface LogEntry {
+  id: string
+  time: string
+  category: LogCategory
+  message: string
+}
+
 // 策略
 export interface Strategy {
   id: string
@@ -102,6 +126,8 @@ export const eMsg = {
   ePage_cta: 1002,
   ePage_test: 1003,
   ePage_order: 1004,
+  ePage_poi: 1005,    // 行情页 POI
+  ePage_log: 1010,    // 策略日志
 
   // save 数据
   eSaveFile: 10000,   // 同步后台

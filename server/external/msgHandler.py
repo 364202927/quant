@@ -1,9 +1,11 @@
 import asyncio
 import inspect
+import re
 from server.utils import switchFn, evtConnect, evtFire, kEvt_Web, kEvt_Engine, rtWeb
-from server.utils.fileConfig import g_config
+from server.utils.fileConfig import g_config, kCtaLogType
 
 kMonitorTask = 'monitorCenter'   # 数据聚合策略: web 需要的策略态与行情都由它统一取
+kLogTimePrefix = re.compile(r'^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s*')
 
 eMsgId = {
     #set数据,内部通知
@@ -15,6 +17,8 @@ eMsgId = {
     'ePage_cta':1002, #策略管理page
     'ePage_test':1003, #回测page
     'ePage_order':1004, #订单管理
+    'ePage_poi':1005, #行情page POI位
+    'ePage_log':1010, #策略日志
     #save数据，设置信息
     'eSaveFile':10000, #保存
     'eStartBackTest':11000,#开启回测
@@ -24,6 +28,9 @@ class msgHandler:
     "消息事件处理器: 数据由 monitorCenter 统一取, 这里只做页面形状组装与协议转换"
 
     BACKTEST_TIMEOUT = 600  # 隔离回测最长等待秒数, 仅防策略回调异常导致的永久挂起
+    LOG_LIMIT = 100        # 日志首次/兜底返回条数
+    LOG_MAX = 200          # 单次日志返回上限
+    LOG_MSG_MAX = 2000     # 单条日志截断长度
 
     def __init__(self):
         self.__page = 0
@@ -58,6 +65,12 @@ class msgHandler:
         async def initStartFile():#策略管理页: 已加载策略 + 策略发布的快照
             data = await self._data('strategies', 'poi')
             return rtWeb({'strategies': data.get('strategies') or [], 'poi': data.get('poi')})
+        async def initPoi():#行情页: poiSentinel 快照(含各周期位与开始日期)
+            data = await self._data('poi')
+            return rtWeb({'poi': data.get('poi')})
+        def readLog():#策略日志: 增量读取 ctaLogBuffer, 用 afterId 定位, 不推进共享游标
+            opts = msg[0] if msg and isinstance(msg[0], dict) else {}
+            return self._logPage(opts.get('afterId'), opts.get('limit'))
         async def initBacktesting():
             strategies = (await self._data('strategies')).get('strategies') or []
             return [item['className'] for item in strategies if item.get('active')]
@@ -76,6 +89,8 @@ class msgHandler:
                         eMsgId['ePage_cta']:initStartFile,
                         eMsgId['ePage_test']:initBacktesting,
                         eMsgId['ePage_order']:initOrders,
+                        eMsgId['ePage_poi']: initPoi,
+                        eMsgId['ePage_log']: readLog,
                         eMsgId['eSaveFile']:saveConfig,
                         eMsgId['eStartBackTest']:startBackTest},
                         key=id)
@@ -95,6 +110,28 @@ class msgHandler:
         if not page:
             return self._emptyGrid() if isinstance(opts.get('grid'), dict) else self._emptyPage()
         return rtWeb(page)
+
+    # 策略日志分页: afterId 命中则取其后的新记录, 否则(首次/已淘汰)返回末尾 limit 条
+    def _logPage(self, afterId, limit) -> dict:
+        buf = g_config.get(kCtaLogType)
+        records = list(buf.buffer()) if buf is not None else []
+        count = min(limit, self.LOG_MAX) if isinstance(limit, int) and limit > 0 else self.LOG_LIMIT
+        afterId = afterId if isinstance(afterId, str) else ''
+        start = next((i + 1 for i, record in enumerate(records) if record.get('id') == afterId), None)
+        if start is None:
+            start = max(len(records) - count, 0)
+        items = [self._logItem(record) for record in records[start:start + count]]
+        return {'items': items, 'lastId': items[-1]['id'] if items else afterId, 'total': len(records)}
+
+    @classmethod
+    def _logItem(cls, record: dict) -> dict:
+        data = record.get('data') or {}
+        time = record.get('time')
+        message = str(data.get('msg', ''))
+        return {'id': record.get('id', ''),
+                'time': time.strftime('%Y-%m-%d %H:%M:%S') if hasattr(time, 'strftime') else str(time),
+                'cat': data.get('cat') or 'log',
+                'msg': kLogTimePrefix.sub('', message, count=1)[:cls.LOG_MSG_MAX]}
 
     async def _runBackTest(self, id, taskName: str | None = None) -> dict:
         if id == 1:  # 快速回测: 全量一次算完

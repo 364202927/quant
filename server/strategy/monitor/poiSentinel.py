@@ -4,7 +4,7 @@ from server.indicators.baseIndicators import lastValue, toFrame
 from server.indicators.trend.poi import PoiZone
 from server.market import eMarketId
 from server.strategy.base.contractCTA import contractCTA
-from server.utils import ctaLog, ctaWarn, evtReturn, kEvt_Market, spot, swapU
+from server.utils import ctaSignal, ctaErr, evtReturn, kEvt_Market, spot, swapU
 
 # 更新组: 触发周期 -> 本次要重新提取的 K线周期
 kGroups = {'1d': ('1W', '1D'), '4h': ('4h',), '1h': ('1h',)}
@@ -12,6 +12,7 @@ kTfs = tuple(tf for group in kGroups.values() for tf in group)
 kFetch = {'1W': 1825, '1D': 1825, '4h': 730, '1h': 180}   # 本地 5m 重采样后按天裁剪
 kMinBars = {'1W': 30, '1D': 30, '4h': 20, '1h': 20}
 kMaxShow = 4          # 每个方向最多保留几个位: 一个周期取最近的一条, 覆盖 1W/1D/4h/1h
+kShowZones = 2        # web 展示: 每个周期每个方向取距现价最近的条数
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,8 @@ class PoiSnapshot:
     trend4h: int = 0
     price: float = 0.0
     ladder: tuple[PoiZone, ...] = ()   # 全部位(未截断), 供 mantis 盘中破位后找下一个 S/R
+    zones: tuple[PoiZone, ...] = ()    # web 展示用: 各周期近价位, 带 startAt
+    coin: str = ''                     # 行情页币种键, 如 binance_swap_BTCUSDT
 
 
 class poiSentinel(contractCTA):
@@ -48,6 +51,7 @@ class poiSentinel(contractCTA):
     async def load(self) -> None:
         self.perpSym = swapU(self.BASE_COIN)
         self.spotSym = spot(self.BASE_COIN)
+        self._coin = f'{self.EX_NAME}_swap_{self.BASE_COIN.replace("/", "")}'
         self.regTime(*kGroups)
         self.regIndicators({
             'kLine': 'other.kLine',
@@ -90,7 +94,7 @@ class poiSentinel(contractCTA):
         for tf in kGroups[key]:
             pdObj = await self.kLine.getLocal(self.perpSym, timeFrame=tf, days=kFetch[tf])
             if pdObj.size() < kMinBars[tf]:
-                ctaWarn(f'[poiSentinel] {tf} K线不足: {pdObj.size()}<{kMinBars[tf]}, 跳过本轮')
+                ctaErr(f'[poiSentinel] {tf} K线不足: {pdObj.size()}<{kMinBars[tf]}, 跳过本轮')
                 return
             frame = toFrame(pdObj.getIndicators(self.atr, self.ms))
             frames[tf] = frame
@@ -111,7 +115,7 @@ class poiSentinel(contractCTA):
             await self.kLine.refresh(self.spotSym)
             spot1d = await self.kLine.getLocal(self.spotSym, timeFrame='1D', days=120, withFlow=True)
             if spot1d.empty():
-                ctaWarn('[poiSentinel] 现货 1D K线为空, 跳过宏观更新')
+                ctaErr('[poiSentinel] 现货 1D K线为空, 跳过宏观更新')
                 return
             slope = lastValue(toFrame(self.cvd.calculateTa(spot1d)), 'cvd_slope')
             self._macro = next((name for name, hit in (
@@ -127,9 +131,9 @@ class poiSentinel(contractCTA):
             if pdFund is not None and not pdFund.empty():
                 self._funding = lastValue(toFrame(self.funding.calculateTa(pdFund)), 'funding_pct')
             else:
-                ctaWarn('[poiSentinel] 资金费率数据为空, 沿用上一值')
+                ctaErr('[poiSentinel] 资金费率数据为空, 沿用上一值')
         except Exception as exception:
-            ctaWarn(f'[poiSentinel] 资金费率更新失败, 沿用上一值: {exception}')
+            ctaErr(f'[poiSentinel] 资金费率更新失败, 沿用上一值: {exception}')
 
         if len(self._levels) < len(kTfs):
             return
@@ -148,7 +152,7 @@ class poiSentinel(contractCTA):
             vpVah=self._vp[1], vpVal=self._vp[2], fundingPct=self._funding,
             fibUp=self._fibUp, fibDown=self._fibDown, supports=supports, resistances=resistances,
             updatedAt=time.time(), revision=self._rev, trend4h=self._trend4h, price=price,
-            ladder=self._ladder))
+            ladder=self._ladder, zones=self._zones(price), coin=self._coin))
         if changed:
             self._log(price, supports, resistances)
 
@@ -188,6 +192,16 @@ class poiSentinel(contractCTA):
         resistances = list(self._fill(resistances[:kMaxShow], self._fibUp, price, 'R'))
         return tuple(supports), tuple(resistances)
 
+    def _zones(self, price: float) -> tuple[PoiZone, ...]:
+        'web 展示用: 每个周期按方向取距现价最近的 kShowZones 条'
+        picked = []
+        for tf in kTfs:
+            levels = self._levels.get(tf, [])
+            for side in ('S', 'R'):
+                nearest = sorted((z for z in levels if z.side == side), key=lambda z: abs(z.mid - price))
+                picked.extend(nearest[:kShowZones])
+        return tuple(picked)
+
     def _merge(self, levels: list[PoiZone]) -> list[PoiZone]:
         '同角色且价位几乎重合的跨周期位只留权重大的那个(不扩宽区间)'
         levels = sorted(levels, key=lambda z: (z.side, z.mid))
@@ -220,13 +234,13 @@ class poiSentinel(contractCTA):
 
     def _log(self, price: float, supports: tuple[PoiZone, ...], resistances: tuple[PoiZone, ...]) -> None:
         atr1h = self._atr.get('1h', 0.0)
-        ctaLog(f"[POI rev{self._rev}] price={price:.1f} ATR1h={atr1h:.0f} ATR4h={self._atr.get('4h', 0.0):.0f} "
+        ctaSignal(f"[POI rev{self._rev}] price={price:.1f} ATR1h={atr1h:.0f} ATR4h={self._atr.get('4h', 0.0):.0f} "
             f"macro={self._macro} trend4h={self._trend4h} funding={self._funding:.2f} "
             f"VP={self._vp[0]:.0f}/{self._vp[1]:.0f}/{self._vp[2]:.0f}")
         for tag, zones in (('阻力', resistances), ('支撑', supports)):
             for i, zone in enumerate(zones):
                 flip = ' 翻' if zone.side != ('S' if zone.kind == 'L' else 'R') else ''
-                ctaLog(f"  {tag}{'*' if i == 0 else ' '} {zone.side}[{zone.tf}] "
+                ctaSignal(f"  {tag}{'*' if i == 0 else ' '} {zone.side}[{zone.tf}] "
                     f"{zone.low:.1f}~{zone.high:.1f} 中{zone.mid:.1f} 触{zone.touches} w{zone.weight:g} "
                     f"{'新' if zone.state == 'fresh' else '破'}{flip} 距{(zone.mid - price) / price:+.2%}")
 

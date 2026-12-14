@@ -28,6 +28,8 @@ kEvt_Notify = 'evtNotify'       #日志通知: logger notify=True 时发到notif
 
 #log
 kLog,kError,kInfo,kWarn = 'log','err','info','warn'
+# 策略日志分类: 普通/信号/订单/错误, web 按此筛选与着色
+kCatLog,kCatSignal,kCatOrder,kCatError = 'log','signal','order','error'
 
 # 导出常用工具函数和类
 from server.utils.recordBuffer import recordBuffer
@@ -35,7 +37,7 @@ from server.utils.fileConfig import g_config
 from server.utils.pdData import pdData
 from server.utils.science import inRange, binanceTimestamp, time2ID,division
 from server.utils.decoratorTool import singleton, extInterface
-from server.utils.logger import log,info,warn,err,logJson,logFormat,ctaLog,ctaInfo,ctaWarn,ctaErr
+from server.utils.logger import log,info,warn,err,logJson,logFormat,ctaLog,ctaSignal,ctaOrder,ctaErr
 from server.utils.common import (
     generateId,
     spot,
@@ -93,9 +95,13 @@ __all__ = [
     'logFormat',
     'logJson',
     'ctaLog',
-    'ctaInfo',
-    'ctaWarn',
+    'ctaSignal',
+    'ctaOrder',
     'ctaErr',
+    'kCatLog',
+    'kCatSignal',
+    'kCatOrder',
+    'kCatError',
     'spot',
     'swapU',
     'swapC',

@@ -7,9 +7,10 @@ export default defineComponent({
 </script>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import { type MenuItem, eMenuId } from '../types'
 import uiLog from './uiLog.vue'
+import { logFeed } from '../utils/logFeed'
 
 // 页面映射
 const PageMarket = defineAsyncComponent(() => import('./pages/PageMarket.vue'))
@@ -41,16 +42,24 @@ const props = defineProps<{ activeItem: MenuItem }>()
 const currentPage = computed(() => pageComponents[props.activeItem.id])
 const currentHint = computed(() => pageHints[props.activeItem.id])
 
-// 日志面板：宽屏默认展开；设置页及窄屏默认收起
-const wideScreen = window.matchMedia('(min-width: 1280px)')
+// 日志面板默认隐藏; 切换页面不重置开关状态
 const logOpen = ref(false)
-watch(() => props.activeItem.id, (id) => {
-  logOpen.value = id !== eMenuId.eSettings && wideScreen.matches
-}, { immediate: true })
+const { unread } = logFeed
+// 面板隐藏且有新消息时铃铛亮色 + 未读数, 其余状态灰色
+const bellHot = computed(() => !logOpen.value && unread.value > 0)
 
 function toggleLog(): void {
   logOpen.value = !logOpen.value
 }
+
+watch(logOpen, (open) => {
+  if (open) logFeed.markRead()
+})
+watch(() => logFeed.entries.value.length, () => {
+  if (logOpen.value) logFeed.markRead()
+})
+onMounted(() => logFeed.start())
+onUnmounted(() => logFeed.stop())
 </script>
 
 <template>
@@ -74,11 +83,17 @@ function toggleLog(): void {
         </span>
         <button @click="toggleLog" :title="logOpen ? '收起运行日志' : '展开运行日志'"
           class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors"
-          :class="logOpen
-            ? 'border-paper-line bg-paper-soft text-ink'
-            : 'border-transparent text-ink-soft hover:border-paper-line hover:bg-paper-soft hover:text-ink'">
-          <i class="ri-terminal-box-line text-base"></i>
+          :class="bellHot
+            ? 'border-amber-400/50 bg-amber-400/10 text-amber-400'
+            : logOpen
+              ? 'border-paper-line bg-paper-soft text-ink-soft'
+              : 'border-transparent text-ink-faint hover:border-paper-line hover:bg-paper-soft hover:text-ink'">
+          <i :class="[bellHot ? 'ri-notification-3-fill' : 'ri-notification-3-line', 'text-base']"></i>
           <span class="hidden sm:inline">{{ logOpen ? '收起日志' : '运行日志' }}</span>
+          <span v-if="bellHot"
+            class="min-w-[16px] rounded-full bg-amber-400 px-1 text-center text-[10px] font-semibold leading-4 text-paper">
+            {{ unread > 99 ? '99+' : unread }}
+          </span>
         </button>
       </div>
     </header>

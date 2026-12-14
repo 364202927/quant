@@ -27,6 +27,7 @@ class PoiZone:
     sources: tuple[tuple[str, str, float], ...]
     atr: float
     brokenAt: float = 0.0
+    startAt: float = 0.0            # 区间起点: 聚类内最早枢轴K线的开始时间(epoch 秒), Fib 外推位为 0
 
     @property
     def width(self) -> float:
@@ -131,7 +132,14 @@ class poi(baseIndicators):
                        weight=kWeights[tf] + min(len(cluster) - 1, 2) * 0.5,
                        side=side, kind=kind, tf=tf, state='broken' if broken else 'fresh',
                        touches=len(cluster), sources=tuple((tf, kind, p[0]) for p in cluster), atr=atr,
-                       brokenAt=self._brokenAt(frame, kind, low, high, last) if broken else 0.0)
+                       brokenAt=self._brokenAt(frame, kind, low, high, last) if broken else 0.0,
+                       startAt=self._barTime(frame, min(p[1] for p in cluster)))
+
+    @staticmethod
+    def _barTime(frame: pd.DataFrame, index: int) -> float:
+        if 'candle_begin_time' not in frame.columns:
+            return 0.0
+        return float(pd.Timestamp(frame['candle_begin_time'].iloc[index]).timestamp())
 
     @staticmethod
     def _brokenAt(frame: pd.DataFrame, kind: str, low: float, high: float, last: int) -> float:

@@ -86,33 +86,33 @@ defineExpose({
 </script>
 
 <template>
-  <aside class="flex w-16 shrink-0 flex-col border-r border-black/20 bg-[#2a241c] text-[#e9dfcc] shadow-2xl z-10 md:w-56">
+  <aside class="flex w-16 shrink-0 flex-col border-r border-paper-line bg-paper-base text-ink shadow-2xl z-10 md:w-56">
     <!-- Logo 区域 -->
-    <div class="flex h-16 shrink-0 items-center justify-center gap-3 border-b border-white/10 px-3 md:justify-start md:px-5">
-      <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#d3ab67] text-[#2a241c]">
+    <div class="flex h-16 shrink-0 items-center justify-center gap-3 border-b border-paper-line px-3 md:justify-start md:px-5">
+      <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#d3ab67] text-paper-base">
         <i class="ri-pulse-line text-lg"></i>
       </div>
       <div class="hidden min-w-0 md:block">
-        <p class="truncate text-sm font-semibold tracking-wide text-[#f4e9d3]">Quant Desk</p>
-        <p class="truncate text-[10px] uppercase tracking-[0.18em] text-[#8f816b]">Trading Terminal</p>
+        <p class="truncate text-sm font-semibold tracking-wide text-ink">Quant Desk</p>
+        <p class="truncate text-[10px] uppercase tracking-[0.18em] text-ink-faint">Trading Terminal</p>
       </div>
     </div>
 
     <!-- 菜单列表 -->
     <nav class="flex-1 overflow-y-auto px-2 py-4 md:px-3">
-      <p class="mb-2 hidden px-2 text-[10px] font-medium uppercase tracking-[0.2em] text-[#7d705d] md:block">工作台</p>
+      <p class="mb-2 hidden px-2 text-[10px] font-medium uppercase tracking-[0.2em] text-ink-faint md:block">工作台</p>
       <ul class="space-y-1">
         <li v-for="item in menuItems.filter(i => i.id !== eMenuId.eSettings)" :key="item.id">
           <button @click="onSelect(item)" :disabled="isDisabled || activeItem.id === item.id" :title="item.name"
             class="relative flex w-full items-center justify-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors duration-150 md:justify-start"
             :class="[
               activeItem.id === item.id
-                ? 'bg-white/[0.07] text-[#f0d6a2]'
-                : 'text-[#b6a98f] hover:bg-white/5 hover:text-[#f5ead6]',
+                ? 'bg-paper-deep text-amber-400'
+                : 'text-ink-soft hover:bg-paper-deep hover:text-ink',
               isDisabled ? 'cursor-not-allowed opacity-45' : 'cursor-pointer'
             ]">
             <span v-if="activeItem.id === item.id"
-              class="absolute left-0 top-1/2 h-5 w-0.5 -translate-y-1/2 rounded-r bg-[#d3ab67]"></span>
+              class="absolute left-0 top-1/2 h-5 w-0.5 -translate-y-1/2 rounded-r bg-amber-400"></span>
             <i :class="[item.icon, 'shrink-0 text-xl']"></i>
             <span class="hidden truncate md:inline">{{ item.name }}</span>
           </button>
@@ -121,23 +121,23 @@ defineExpose({
     </nav>
 
     <!-- 底部用户信息 -->
-    <div class="border-t border-white/10 p-3 md:p-4">
+    <div class="border-t border-paper-line p-3 md:p-4">
       <div class="flex items-center justify-center gap-3 md:justify-between">
         <div class="flex min-w-0 items-center gap-3">
-          <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#d3ab67] text-sm font-bold text-[#2a241c]">
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#d3ab67] text-sm font-bold text-paper-base">
             {{ getUserInitial() }}
           </div>
           <div class="hidden min-w-0 md:block">
-            <p class="text-[10px] uppercase tracking-wider text-[#7d705d]">当前用户</p>
-            <p class="truncate text-sm text-[#e9dfcc]">{{ userName || '未登录' }}</p>
+            <p class="text-[10px] uppercase tracking-wider text-ink-faint">当前用户</p>
+            <p class="truncate text-sm text-ink">{{ userName || '未登录' }}</p>
           </div>
         </div>
         <!-- 设置按钮 -->
         <button @click="onSettingsClick" title="设置"
           class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition-colors"
           :class="activeItem.id === eMenuId.eSettings
-            ? 'bg-white/[0.07] text-[#f0d6a2]'
-            : 'text-[#8f816b] hover:bg-white/5 hover:text-[#f5ead6]'">
+            ? 'bg-paper-deep text-amber-400'
+            : 'text-ink-faint hover:bg-paper-deep hover:text-ink'">
           <i class="ri-settings-3-line text-xl"></i>
         </button>
       </div>

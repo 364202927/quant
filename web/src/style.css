@@ -6,9 +6,9 @@
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
   line-height: 1.5;
   font-weight: 400;
-  color-scheme: light;
-  color: #3a3226;
-  background-color: #f3ead4;
+  color-scheme: dark;
+  color: #e6eaf0;
+  background-color: #0f1216;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -27,18 +27,18 @@ body,
 body {
   min-width: 320px;
   overflow: hidden;
-  background-color: #f3ead4;
+  background-color: #0f1216;
 }
 
 ::selection {
-  background: #e2d2ab;
-  color: #2c251c;
+  background: rgba(59, 130, 246, 0.35);
+  color: #e6eaf0;
 }
 
-/* 细窄的暖色滚动条，避免默认白色滚动槽破坏纸张底色 */
+/* 细窄的深色滚动条 */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #cdbd9c transparent;
+  scrollbar-color: #3a4452 transparent;
 }
 
 *::-webkit-scrollbar {
@@ -47,7 +47,7 @@ body {
 }
 
 *::-webkit-scrollbar-thumb {
-  background-color: #cdbd9c;
+  background-color: #3a4452;
   border-radius: 9999px;
 }
 
@@ -59,8 +59,8 @@ body {
   .panel {
     @apply rounded-xl border border-paper-line bg-paper-soft;
     box-shadow:
-      0 1px 2px rgba(58, 50, 38, 0.04),
-      0 18px 40px -32px rgba(58, 50, 38, 0.45);
+      0 1px 2px rgba(0, 0, 0, 0.35),
+      0 18px 40px -32px rgba(0, 0, 0, 0.8);
   }
 
   .panel-header {

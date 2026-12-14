@@ -20,7 +20,9 @@ import {
   type Time,
 } from "lightweight-charts";
 import { DrawingManager, type DrawingKind, type OHLC } from "lightweight-charts-drawing";
-import type { BacktestTradeRecord, CandlestickData } from "../types";
+import type { BacktestTradeRecord, CandlestickData, PoiZone } from "../types";
+import { chartColors } from "../config/theme";
+import { PoiZonePrimitive } from "./poiPrimitive";
 import {
   DepthHeatmapPrimitive,
   LiqHeatmapPrimitive,
@@ -264,6 +266,8 @@ function createDrawings(
   // 放置完成后库会自动 setTool(null), 同步按钮高亮与拖拽放行状态
   manager.on("tool", (tool) => {
     activeTool.value = tool;
+    // 矩形要求预览精确跟随鼠标, 只在矩形工具打开时关闭弱吸附
+    manager.setMagnet(tool === "rectangle" ? "off" : "weak");
   });
 
   // 不在绘图模式下改 handleScroll/handleScale: DrawingManager 手势期间会自己 holdChart,
@@ -553,6 +557,8 @@ interface Props {
   downAlert?: number | null;
   /** 行情页开启: 可见区事件 + 前插保持视口 + 尾部追加跟随 */
   stream?: boolean;
+  /** 行情页 POI 水平位(已按周期/全周期筛选) */
+  poiZones?: PoiZone[];
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -565,6 +571,7 @@ const props = withDefaults(defineProps<Props>(), {
   upAlert: null,
   downAlert: null,
   stream: false,
+  poiZones: () => [],
 });
 
 const emit = defineEmits<{
@@ -576,8 +583,8 @@ const emit = defineEmits<{
   visibleRange: [param: { from: number; to: number; timeFrom: number; timeTo: number }];
 }>();
 
-const VOLUME_UP_COLOR = "rgba(34, 197, 94, 0.38)";
-const VOLUME_DOWN_COLOR = "rgba(239, 68, 68, 0.38)";
+const VOLUME_UP_COLOR = chartColors.volumeUp;
+const VOLUME_DOWN_COLOR = chartColors.volumeDown;
 const AUTO_PADDING = 0.08;
 const FIT_PADDING = 0.12;
 const TRADE_SIDE_BARS = 35;
@@ -649,6 +656,7 @@ let vwapSeries: ISeriesApi<"Line"> | null = null;
 let tradeMarkers: ISeriesMarkersPluginApi<Time> | null = null;
 let depthPrimitive: DepthHeatmapPrimitive | null = null;
 let liqPrimitive: LiqHeatmapPrimitive | null = null;
+let poiPrimitive: PoiZonePrimitive | null = null;
 let priceRange: PriceRange | null = null;
 let panes: IndicatorPanes | null = null;
 let alertLines: AlertLines | null = null;
@@ -701,7 +709,7 @@ function vwapPoint(bar: CandlestickData): LineData | null {
 function ensureVolumeSeries(instance: IChartApi): ISeriesApi<"Histogram"> {
   if (!volumeSeries) {
     volumeSeries = instance.addSeries(HistogramSeries, {
-      color: "rgba(148, 163, 184, 0.45)",
+      color: chartColors.volumeFallback,
       priceFormat: { type: "volume" },
       priceScaleId: "volume",
     });
@@ -712,7 +720,7 @@ function ensureVolumeSeries(instance: IChartApi): ISeriesApi<"Histogram"> {
 
 function ensureVwapSeries(instance: IChartApi): ISeriesApi<"Line"> {
   vwapSeries ??= instance.addSeries(LineSeries, {
-    color: "#2563eb",
+    color: chartColors.vwap,
     lineWidth: 2,
     priceLineVisible: false,
     lastValueVisible: false,
@@ -887,18 +895,18 @@ function initChart(): void {
     width: container.clientWidth,
     height: props.fill ? container.clientHeight : props.height,
     layout: {
-      background: { color: "#fbf7ec" },
-      textColor: "#74664f",
+      background: { color: chartColors.background },
+      textColor: chartColors.text,
       attributionLogo: false,
       panes: {
         enableResize: true,
-        separatorColor: "#ddd0b2",
-        separatorHoverColor: "rgba(116, 102, 79, 0.18)",
+        separatorColor: chartColors.paneSeparator,
+        separatorHoverColor: "rgba(154, 164, 178, 0.18)",
       },
     },
     grid: {
-      vertLines: { color: "#eadfc8" },
-      horzLines: { color: "#eadfc8" },
+      vertLines: { color: chartColors.grid },
+      horzLines: { color: chartColors.grid },
     },
     handleScroll: {
       mouseWheel: true,
@@ -914,12 +922,12 @@ function initChart(): void {
     },
     crosshair: { mode: CrosshairMode.Normal },
     rightPriceScale: {
-      borderColor: "#ddd0b2",
+      borderColor: chartColors.border,
       autoScale: false,
       scaleMargins: { top: 0.1, bottom: 0.25 },
     },
     timeScale: {
-      borderColor: "#ddd0b2",
+      borderColor: chartColors.border,
       timeVisible: true,
       secondsVisible: false,
       rightOffset: 8,
@@ -939,6 +947,9 @@ function initChart(): void {
 
   priceRange = createPriceRange(chart);
   panes = createIndicatorPanes(chart, () => fundingEnabled.value);
+  poiPrimitive = new PoiZonePrimitive(series, createBarResolver(chart, () => displayData.value));
+  series.attachPrimitive(poiPrimitive);
+  poiPrimitive.setZones(props.poiZones);
   alertLines = createAlertLines(series, (side) => (side === "up" ? props.upAlert : props.downAlert));
   drawings = createDrawings(
     chart,
@@ -1030,6 +1041,7 @@ watch(displayData, (next, prev) => {
 });
 
 watch(() => props.tradeRecords, updateTradeMarkers);
+watch(() => props.poiZones, (zones) => poiPrimitive?.setZones(zones));
 watch([() => props.upAlert, () => props.downAlert], () => alertLines?.sync());
 watch(activePeriod, () => {
   liqPrimitive?.setThreshold(liqThresholdByPeriod[activePeriod.value]);
@@ -1055,10 +1067,11 @@ onUnmounted(() => {
   visibleRangeFrame = 0;
   if (depthPrimitive) candlestickSeries?.detachPrimitive(depthPrimitive);
   if (liqPrimitive) candlestickSeries?.detachPrimitive(liqPrimitive);
+  if (poiPrimitive) candlestickSeries?.detachPrimitive(poiPrimitive);
   panes?.remove();
   chart?.remove();
   chart = candlestickSeries = null;
-  depthPrimitive = liqPrimitive = null;
+  depthPrimitive = liqPrimitive = poiPrimitive = null;
   priceRange = panes = alertLines = drawings = detachPointer = null;
 });
 

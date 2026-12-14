@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted } from 'vue'
 import * as echarts from 'echarts'
 import LightweightChart from '../../utils/LightweightChart.vue'
 import type { CandlestickData } from '../../types'
+import { uiColors } from '../../config/theme'
 
 // 饼图容器
 const pieChart = ref<HTMLDivElement | null>(null)
@@ -38,7 +39,10 @@ function initPieChart(): void {
   const option: echarts.EChartsOption = {
     tooltip: {
       trigger: 'item',
-      formatter: '{b}: {c} USDT ({d}%)'
+      formatter: '{b}: {c} USDT ({d}%)',
+      backgroundColor: uiColors.surfaceDeep,
+      borderColor: uiColors.border,
+      textStyle: { color: uiColors.text }
     },
     legend: { show: false },
     series: [{
@@ -48,7 +52,7 @@ function initPieChart(): void {
       avoidLabelOverlap: false,
       itemStyle: {
         borderRadius: 8,
-        borderColor: '#fbf7ec',
+        borderColor: uiColors.surface,
         borderWidth: 2
       },
       label: {

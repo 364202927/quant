@@ -43,7 +43,7 @@ class engine:
             if not object:
                 return {}
             return object.method(fnName, *fnArgs)
-        print('~~~~engine:call~~',args)
+        # print('~~~~engine:call~~',args)
         if not args:
             return None
         return _callFn(*args)

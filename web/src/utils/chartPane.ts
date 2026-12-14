@@ -10,6 +10,7 @@ import {
   type LineData,
   type Time,
 } from "lightweight-charts";
+import { chartColors } from "../config/theme";
 
 type PaneKind = "histogram" | "line" | "candle";
 
@@ -52,7 +53,7 @@ export interface PaneConfig<T> {
   minMove?: number;
 }
 
-const TITLE_COLOR = "rgba(116, 102, 79, 0.5)";
+const TITLE_COLOR = chartColors.paneTitle;
 const TITLE_SIZE = 11;
 
 // 独立指标面板: 一个系列 + 左上标题; 面板由库按 stretch factor 分配高度, 不再依赖固定下标

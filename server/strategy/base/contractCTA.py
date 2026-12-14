@@ -3,7 +3,7 @@ import time
 from dataclasses import dataclass
 from server.strategy.base.baseCTA import *
 from server.market import eMarketId, kMaxMarginUse, kMaxStopPct, kMinStopPct, kPm
-from server.utils import ctaWarn, evtReturn, kEvt_Market
+from server.utils import ctaErr, evtReturn, kEvt_Market
 from server.utils.science import kMarginRatio
 
 # 风险风格表: 整组参数, 子类改 RISK_STYLE 或 setRiskStyle 切换, 下单时可临时指定
@@ -70,7 +70,7 @@ class contractCTA(baseCTA):
         params['maxStopPct'] = min(float(params['maxStopPct']), kMaxStopPct,
                                    kMaxMarginUse / params['leverage'])
         if params['minStopPct'] >= params['maxStopPct']:
-            ctaWarn(f'[{self.name()}] 止损区间异常: {params["minStopPct"]:.4%}~{params["maxStopPct"]:.4%}')
+            ctaErr(f'[{self.name()}] 止损区间异常: {params["minStopPct"]:.4%}~{params["maxStopPct"]:.4%}')
             params['minStopPct'] = params['maxStopPct'] / 2
         return params
 
@@ -136,11 +136,11 @@ class contractCTA(baseCTA):
         '下单参数包(仓位/杠杆/止损): 冷却与账户熔断在这里拦, 被拦返回 None(原因见 blockReason)'
         self.blockReason = ''
         if self.isSleeping():
-            ctaWarn(f'[{self.name()}] 连亏冷却中, 剩余 {self.sleepRemain / 60:.0f}min')
+            ctaErr(f'[{self.name()}] 连亏冷却中, 剩余 {self.sleepRemain / 60:.0f}min')
             return self._block(f'连亏冷却中, 剩余{self.sleepRemain / 60:.0f}min')
         allowed, reason = self.riskGate()
         if not allowed:
-            ctaWarn(f'[{self.name()}] 账户熔断拦截: {reason}')
+            ctaErr(f'[{self.name()}] 账户熔断拦截: {reason}')
             return self._block(f'账户熔断: {reason}')
         params = self._riskParams(plan.style)
         sizing = self.calcSizing(plan, params)
@@ -182,7 +182,7 @@ class contractCTA(baseCTA):
         self.sleepUntil = time.time() + self.cooldownSec
         self.lossStreak = 0
         self.halfRiskNext = self.halfRiskOnResume
-        ctaWarn(f'[{self.name()}] 连亏 {self.maxLossStreak} 笔触发冷却 {self.cooldownSec / 3600:.1f}h, '
+        ctaErr(f'[{self.name()}] 连亏 {self.maxLossStreak} 笔触发冷却 {self.cooldownSec / 3600:.1f}h, '
              f'复出半仓={self.halfRiskNext}')
 
     def riskSnapshot(self) -> dict:
