@@ -18,7 +18,7 @@ export interface CandlestickData {
   cvd?: number | null
 }
 
-// POI 位(后端 poiSentinel 快照)
+// 反应端 POI(后端 poiSentinel 快照)
 export interface PoiZone {
   low: number
   high: number
@@ -26,10 +26,43 @@ export interface PoiZone {
   tf: string
   side: string
   startAt: number
+  tier?: string
+  parentId?: string
   weight?: number
   kind?: string
   state?: string
   touches?: number
+}
+
+export interface PoiLiquidityPool {
+  id: string
+  low: number
+  high: number
+  mid: number
+  side: string
+  tf: string
+  source: string
+  estimated: boolean
+  state: string
+}
+
+export interface PoiPair {
+  id: string
+  side: string
+  state: string
+  reaction: PoiZone
+  entryLiquidity: PoiLiquidityPool
+  targetPois: PoiZone[]
+  createdAt?: number
+}
+
+export interface RiskContext {
+  trend1d: string
+  riskState: string
+  fundingPct: number
+  alerts: string[]
+  dataOk: boolean
+  snapshotAt: number
 }
 
 // 策略日志分类: 普通/信号/订单/错误

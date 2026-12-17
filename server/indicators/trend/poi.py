@@ -1,6 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from server.indicators.baseIndicators import *
+from server.indicators.trend.supportResistance import kSwingBars
 
 kWeights = {'1M': 5, '1W': 4, '1D': 3, '4h': 2, '1h': 1}
 kTfBySeconds = ((27 * 86400, '1M'), (6 * 86400, '1W'), (20 * 3600, '1D'), (3 * 3600, '4h'), (1800, '1h'))
@@ -28,6 +29,12 @@ class PoiZone:
     atr: float
     brokenAt: float = 0.0
     startAt: float = 0.0            # 区间起点: 聚类内最早枢轴K线的开始时间(epoch 秒), Fib 外推位为 0
+    tier: str = 'PRIMARY'           # PRIMARY=1D 父级 / SECONDARY=父级内侧的次级带
+    parentId: str = ''              # 次级所属的 1D 父级 key
+    sourceAts: tuple[float, ...] = ()   # 参与聚类的枢轴时间, 用于判断同一条父腿
+    lastAt: float = 0.0             # 聚类内最近一次枢轴时间, 父腿起点
+    consumedAt: float = 0.0         # 次级被 1H 收盘穿越的时间
+    roles: tuple[str, ...] = ()     # 次级的策略用途
 
     @property
     def width(self) -> float:
@@ -64,10 +71,16 @@ class poi(baseIndicators):
 
     calculateTa = calculate
 
-    def levels(self, data, tf: str = '') -> list[PoiZone]:
-        '把一帧 K线的摆动高低点聚成水平位, 返回按中心价升序'
+    def levels(self, data, tf: str = '', mode: str = 'body') -> list[PoiZone]:
+        """把一帧 K线的摆动高低点聚成水平位, 返回按中心价升序
+
+        mode=body: reaction 端, 枢轴K线用实体上沿/下沿, 不把影线极值算进 reaction;
+        mode=wick: liquidity 端, 保留影线极值/前高前低。
+        """
         frame = self._frame(data)
         self._require(frame, ('high', 'low', 'close', 'atr', 'swing_high', 'swing_low'))
+        if mode not in ('body', 'wick'):
+            raise ValueError(f'mode 只能是 body/wick: {mode}')
         tf = tf or self._inferTf(frame)
         if tf not in kWeights:
             raise ValueError(f'未配置周期: {tf}')
@@ -75,7 +88,7 @@ class poi(baseIndicators):
         if not np.isfinite(atr) or atr <= 0:
             raise ValueError(f'ATR 非法: {atr}')
         close = float(frame['close'].iloc[-1])
-        pivots = self._pivots(frame)
+        pivots = self._pivots(frame, mode)
         out = []
         for kind in ('H', 'L'):
             for cluster in self._cluster([p for p in pivots if p[2] == kind], atr):
@@ -94,11 +107,22 @@ class poi(baseIndicators):
 
     # ── 内部 ──
     @staticmethod
-    def _pivots(frame: pd.DataFrame) -> list[tuple[float, int, str]]:
+    def _pivots(frame: pd.DataFrame, mode: str = 'body') -> list[tuple[float, int, str]]:
+        'swing 列落在确认根(枢轴后 kSwingBars), 价格与实际起点都回到枢轴根'
         pivots = []
         for kind, col in (('H', 'swing_high'), ('L', 'swing_low')):
             values = frame[col].to_numpy(float)
-            pivots += [(float(values[i]), int(i), kind) for i in np.flatnonzero(~np.isnan(values))]
+            for confirm in np.flatnonzero(~np.isnan(values)):
+                pivot = int(confirm) - kSwingBars
+                if pivot < 0:
+                    continue
+                wick = float(values[confirm])
+                if mode == 'wick' or not {'open', 'close'}.issubset(frame.columns):
+                    price = wick
+                else:
+                    row = frame.iloc[pivot]
+                    price = max(float(row['open']), float(row['close'])) if kind == 'H' else min(float(row['open']), float(row['close']))
+                pivots.append((price, pivot, kind))
         return pivots
 
     def _cluster(self, rows: list[tuple[float, int, str]], atr: float) -> list[list[tuple[float, int, str]]]:
@@ -133,7 +157,9 @@ class poi(baseIndicators):
                        side=side, kind=kind, tf=tf, state='broken' if broken else 'fresh',
                        touches=len(cluster), sources=tuple((tf, kind, p[0]) for p in cluster), atr=atr,
                        brokenAt=self._brokenAt(frame, kind, low, high, last) if broken else 0.0,
-                       startAt=self._barTime(frame, min(p[1] for p in cluster)))
+                       startAt=self._barTime(frame, min(p[1] for p in cluster)),
+                       sourceAts=tuple(self._barTime(frame, p[1]) for p in cluster),
+                       lastAt=self._barTime(frame, last))
 
     @staticmethod
     def _barTime(frame: pd.DataFrame, index: int) -> float:

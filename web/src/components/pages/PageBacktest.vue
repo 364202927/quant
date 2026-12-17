@@ -841,6 +841,7 @@ function handleSimKey(event: KeyboardEvent): void {
       return
     case 'l':
     case 'L':
+      if (chartRef.value?.hasDrawingSelection()) return
       openOrderDialog('LONG')
       return
     case 's':

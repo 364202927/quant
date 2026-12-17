@@ -24,10 +24,8 @@ export const uiColors = {
   down: '#ef4444',
 } as const
 
-// POI 矩形按周期区分颜色; fill 为填充色, line 为边框与文字色
+// POI 矩形按方向区分颜色: 阻力蓝、支撑黄; fill 为 50% 透明填充, line 为边框色; 框内文字统一白色
 export const poiColors: Record<string, { fill: string; line: string }> = {
-  '1W': { fill: 'rgba(245, 158, 11, 0.10)', line: 'rgba(245, 158, 11, 0.85)' },
-  '1D': { fill: 'rgba(167, 139, 250, 0.10)', line: 'rgba(167, 139, 250, 0.85)' },
-  '4h': { fill: 'rgba(56, 189, 248, 0.10)', line: 'rgba(56, 189, 248, 0.85)' },
-  '1h': { fill: 'rgba(52, 211, 153, 0.10)', line: 'rgba(52, 211, 153, 0.85)' },
+  R: { fill: 'rgba(59, 130, 246, 0.50)', line: 'rgba(59, 130, 246, 0.85)' },
+  S: { fill: 'rgba(250, 204, 21, 0.50)', line: 'rgba(250, 204, 21, 0.85)' },
 }

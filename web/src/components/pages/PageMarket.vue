@@ -12,10 +12,9 @@ import {
 } from "vue";
 import * as echarts from "echarts";
 import LightweightChart from "../../utils/LightweightChart.vue";
-import { eMsg, type CandlestickData, type PoiZone } from "../../types";
+import { eMsg, type CandlestickData, type PoiZone, type RiskContext } from "../../types";
 import { postMessage } from "../../utils/common";
 import { uiColors } from "../../config/theme";
-import { selectPoiZones, type PoiMode } from "../../utils/poi";
 import {
   barTimeSeconds,
   fixedPeriodSeconds,
@@ -40,7 +39,7 @@ const GRID_MOVE_RATIO = 0.08;
 const LIQ_PRICE_SPAN = 0.04;
 const VISIBLE_DEBOUNCE_MS = 120;
 const OLDER_COOLDOWN_MS = 300;
-const POI_POLL_MS = 60 * 60 * 1000;
+const POI_POLL_MS = 60 * 1000;
 
 interface MarketResponse {
   kLine?: unknown;
@@ -61,6 +60,15 @@ interface VisibleRangePayload {
   timeTo: number;
 }
 
+interface PoiPairView {
+  side: string;
+  reactionLow: number;
+  reactionHigh: number;
+  liquidityLow: number;
+  liquidityHigh: number;
+  targets: number;
+}
+
 const coins = ref<string[]>([]);
 const selectedCoin = ref("");
 const period = ref<KlinePeriod>("5m");
@@ -74,19 +82,13 @@ const loadError = ref("");
 const flowHint = ref("");
 const showDepth = ref(true);
 const showLiq = ref(true);
-const POI_MODES: PoiMode[] = ["all", "current", "off"];
-const POI_MODE_LABELS: Record<PoiMode, string> = {
-  all: "全周期POI",
-  current: "当前周期POI",
-  off: "隐藏POI",
-};
-const poiMode = ref<PoiMode>("current");
-function _cyclePoiMode(): void {
-  const next = POI_MODES[(POI_MODES.indexOf(poiMode.value) + 1) % POI_MODES.length];
-  poiMode.value = next ?? "all";
-}
-const poiZones = shallowRef<PoiZone[]>([]);
+const showPoi = ref(true);
+const poiActiveZones = shallowRef<PoiZone[]>([]);
+const poiOneDayZones = shallowRef<PoiZone[]>([]);
 const poiCoin = ref("");
+const poiRisk = shallowRef<RiskContext | null>(null);
+const poiPairs = shallowRef<PoiPairView[]>([]);
+const poiWarnings = shallowRef<string[]>([]);
 const depthGrid = shallowRef<DepthGrid | null>(null);
 const liqGrid = shallowRef<LiqGrid | null>(null);
 const chartRef = ref<InstanceType<typeof LightweightChart> | null>(null);
@@ -107,18 +109,41 @@ const marketTitle = computed(() => selectedCoin.value || "K线");
 const periodLabel = computed(() =>
   period.value === "1M" ? "month" : period.value,
 );
-const lastPrice = computed(() => allKline.value[allKline.value.length - 1]?.close ?? 0);
+const poiMatched = computed(
+  () => !!poiCoin.value && poiCoin.value === selectedCoin.value,
+);
+const poiCurrentZones = computed(() =>
+  ["5m", "15m", "30m", "1h", "4h"].includes(period.value)
+    ? poiActiveZones.value
+    : poiOneDayZones.value,
+);
 const poiAvailable = computed(
-  () => poiZones.value.length > 0 && poiCoin.value === selectedCoin.value,
+  () => poiCurrentZones.value.length > 0 && poiMatched.value,
+);
+const poiStatus = computed(() => {
+  const risk = poiRisk.value;
+  if (!risk || !poiMatched.value) return "";
+  const alerts = Array.isArray(risk.alerts) && risk.alerts.length
+    ? ` · ${risk.alerts.join(" / ")}`
+    : "";
+  return `${risk.riskState} · 1D ${risk.trend1d} · 资金分位 ${(risk.fundingPct * 100).toFixed(0)}%${alerts}`;
+});
+const poiPairStatus = computed(() => {
+  if (!poiMatched.value || !poiPairs.value.length) return "";
+  return poiPairs.value
+    .map(
+      (pair) =>
+        `${pair.side} 反应 ${pair.reactionLow.toFixed(0)}-${pair.reactionHigh.toFixed(0)} · 流动性 ${pair.liquidityLow.toFixed(0)}-${pair.liquidityHigh.toFixed(0)} · 目标 ${pair.targets}`,
+    )
+    .join(" | ");
+});
+const poiWarningStatus = computed(() =>
+  poiMatched.value && poiWarnings.value.length
+    ? `POI告警: ${poiWarnings.value.join(" / ")}`
+    : "",
 );
 const visiblePoiZones = computed(() =>
-  poiAvailable.value
-    ? selectPoiZones(poiZones.value, {
-        mode: poiMode.value,
-        period: period.value,
-        price: lastPrice.value,
-      })
-    : [],
+  poiAvailable.value && showPoi.value ? poiCurrentZones.value : [],
 );
 const klineSummary = computed(() => {
   if (!selectedCoin.value) return "请选择币种";
@@ -297,7 +322,7 @@ function refreshFlowHint(bars: CandlestickData[]): void {
   flowHint.value = bars.some(hasFlowValue) ? "" : "无 OrderFlow 数据";
 }
 
-function normalizePoiZones(raw: unknown): PoiZone[] {
+function normalizePoiReactions(raw: unknown): PoiZone[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((entry) => {
     if (!entry || typeof entry !== "object") return [];
@@ -308,20 +333,88 @@ function normalizePoiZones(raw: unknown): PoiZone[] {
     const startAt = toNumber(item.startAt) ?? 0;
     const tf = typeof item.tf === "string" ? item.tf : "";
     const side = typeof item.side === "string" ? item.side : "";
+    const tier = typeof item.tier === "string" ? item.tier : "";
+    const parentId = typeof item.parentId === "string" ? item.parentId : "";
     if (low === null || high === null || mid === null || !tf || !side) return [];
-    return [{ low, high, mid, tf, side, startAt }];
+    return [{ low, high, mid, tf, side, startAt, tier, parentId }];
+  });
+}
+
+function normalizeRisk(raw: unknown): RiskContext | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const fundingPct = toNumber(item.fundingPct);
+  const snapshotAt = toNumber(item.snapshotAt) ?? 0;
+  if (fundingPct === null) return null;
+  return {
+    trend1d: typeof item.trend1d === "string" ? item.trend1d : "range",
+    riskState: typeof item.riskState === "string" ? item.riskState : "NORMAL",
+    fundingPct,
+    alerts: Array.isArray(item.alerts) ? item.alerts.filter((x): x is string => typeof x === "string") : [],
+    dataOk: item.dataOk !== false,
+    snapshotAt,
+  };
+}
+
+function normalizePoiPairs(raw: unknown): PoiPairView[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const item = entry as Record<string, unknown>;
+    const reaction = item.reaction as Record<string, unknown> | undefined;
+    const liquidity = item.entryLiquidity as Record<string, unknown> | undefined;
+    const reactionLow = toNumber(reaction?.low);
+    const reactionHigh = toNumber(reaction?.high);
+    const liquidityLow = toNumber(liquidity?.low);
+    const liquidityHigh = toNumber(liquidity?.high);
+    if (
+      reactionLow === null ||
+      reactionHigh === null ||
+      liquidityLow === null ||
+      liquidityHigh === null ||
+      typeof item.side !== "string"
+    )
+      return [];
+    return [
+      {
+        side: item.side,
+        reactionLow,
+        reactionHigh,
+        liquidityLow,
+        liquidityHigh,
+        targets: Array.isArray(item.targetPois)
+          ? item.targetPois.length
+          : Array.isArray(item.targetLiquidity)
+            ? item.targetLiquidity.length
+            : 0,
+      },
+    ];
   });
 }
 
 function applyPoiPayload(raw: unknown): void {
   if (!raw || typeof raw !== "object") {
-    poiZones.value = [];
     poiCoin.value = "";
+    poiRisk.value = null;
+    poiPairs.value = [];
+    poiWarnings.value = [];
+    poiActiveZones.value = [];
+    poiOneDayZones.value = [];
     return;
   }
   const payload = raw as Record<string, unknown>;
   poiCoin.value = typeof payload.coin === "string" ? payload.coin : "";
-  poiZones.value = normalizePoiZones(payload.zones);
+  const reactions = normalizePoiReactions(payload.reactions);
+  poiOneDayZones.value = reactions.filter(
+    (zone) => zone.tf === "1D" && zone.tier !== "SECONDARY",
+  );
+  // 少于1D周期: 只画当前剧本的 reaction POI(多空各一个), 与剧本严格一致
+  poiActiveZones.value = normalizePoiReactions(payload.activeReactions);
+  poiRisk.value = normalizeRisk(payload.risk);
+  poiPairs.value = normalizePoiPairs(payload.pairs);
+  poiWarnings.value = Array.isArray(payload.warnings)
+    ? payload.warnings.filter((item): item is string => typeof item === "string")
+    : [];
 }
 
 async function loadPoi(): Promise<void> {
@@ -826,6 +919,9 @@ onUnmounted(() => {
                 {{ marketTitle }}
               </h2>
               <p class="mt-0.5 text-xs text-ink-soft">{{ klineSummary }}</p>
+              <p v-if="poiStatus" class="mt-0.5 text-[11px] text-ink-faint">{{ poiStatus }}</p>
+              <p v-if="poiPairStatus" class="mt-0.5 text-[11px] text-ink-faint">{{ poiPairStatus }}</p>
+              <p v-if="poiWarningStatus" class="mt-0.5 text-[11px] text-rose-600">{{ poiWarningStatus }}</p>
             </div>
             <span
               v-if="isLoadingCoins"
@@ -915,7 +1011,7 @@ onUnmounted(() => {
                 type="button"
                 :title="
                   poiAvailable
-                    ? '切换 POI 显示: 全周期 / 当前周期 / 不显示'
+                    ? showPoi ? '隐藏反应端 POI' : '显示反应端 POI'
                     : 'POI 仅支持 BTC/USDT 永续'
                 "
                 :disabled="!poiAvailable"
@@ -923,13 +1019,13 @@ onUnmounted(() => {
                 :class="
                   !poiAvailable
                     ? 'cursor-not-allowed border-paper-line bg-paper text-ink-faint opacity-50'
-                    : poiMode === 'off'
+                    : !showPoi
                       ? 'border-paper-line bg-paper text-ink-soft hover:bg-paper-soft'
                       : 'border-indigo-300 bg-indigo-50 text-indigo-700'
                 "
-                @click="_cyclePoiMode"
+                @click="showPoi = !showPoi"
               >
-                {{ POI_MODE_LABELS[poiMode] }}
+                {{ showPoi ? "反应POI" : "POI已隐藏" }}
               </button>
             </div>
           </div>

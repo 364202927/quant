@@ -298,7 +298,7 @@ class pdData:
         pattern = os.path.join(glob.escape(g_config.fils('marketsPath')), '[0-9][0-9][0-9][0-9]',
                                glob.escape(cleanName) + '.parquet')
         filePaths = sorted(glob.glob(pattern), reverse=True)
-        frames = [pf for pf in map(loadFile, filePaths if isFull else filePaths[:1])
+        frames = [pf for pf in map(self._readParquet, filePaths if isFull else filePaths[:1])
                   if pf is not None and not pf.empty]
         if not frames:
             return False
@@ -312,7 +312,11 @@ class pdData:
                 return pd.read_parquet(path, columns=list(columns))
             except (ValueError, KeyError, OSError):
                 pass
-        return loadFile(path)
+        try:
+            return loadFile(path)
+        except (ValueError, KeyError, OSError) as exception:
+            err(f"[pdData] 读取损坏文件失败, 已跳过: {path}: {exception}")
+            return None
 
     def readRange(self, fileName: str, start=None, end=None, columns: list[str] | None = None) -> bool:
         if start is None and end is None:

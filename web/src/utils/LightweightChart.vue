@@ -20,6 +20,7 @@ import {
   type Time,
 } from "lightweight-charts";
 import { DrawingManager, type DrawingKind, type OHLC } from "lightweight-charts-drawing";
+import { attachDrawingKeyboard } from "./drawingKeyboard";
 import type { BacktestTradeRecord, CandlestickData, PoiZone } from "../types";
 import { chartColors } from "../config/theme";
 import { PoiZonePrimitive } from "./poiPrimitive";
@@ -263,6 +264,7 @@ function createDrawings(
   activeTool: Ref<DrawingKind | null>,
 ) {
   const manager = new DrawingManager(chart, series, { magnet: "weak", bars });
+  const detachKeyboard = attachDrawingKeyboard(manager, chart, series, bars);
   // 放置完成后库会自动 setTool(null), 同步按钮高亮与拖拽放行状态
   manager.on("tool", (tool) => {
     activeTool.value = tool;
@@ -298,7 +300,17 @@ function createDrawings(
       // 存档读取/解析失败
     }
   }
-  return { toggle, clear, save, restore, destroy: () => manager.destroy() };
+  return {
+    toggle,
+    clear,
+    save,
+    restore,
+    hasSelection: () => manager.selection().length > 0,
+    destroy: () => {
+      detachKeyboard();
+      manager.destroy();
+    },
+  };
 }
 // =========pricerange=======
 const PRICE_FLOOR = 0;
@@ -873,6 +885,10 @@ function saveDrawings(): void {
   drawings?.save();
 }
 
+function hasDrawingSelection(): boolean {
+  return drawings?.hasSelection() ?? false;
+}
+
 function handlePeriodChange(event: Event): void {
   const value = (event.target as HTMLSelectElement).value as KlinePeriod;
   innerPeriod.value = value;
@@ -1098,6 +1114,7 @@ defineExpose({
   fitPriceToVisible,
   clearDrawings,
   saveDrawings,
+  hasDrawingSelection,
   activeTool,
   applyDepthHeatmap,
   applyLiqHeatmap,

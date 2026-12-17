@@ -1,46 +1,33 @@
-"""mantis 日志格式化: 只拼字符串, 不做决策, 保证每行都能直接看出"位/计划/为什么" """
+"""mantis 日志格式化: 只拼字符串, 不参与状态机决策"""
 
 from server.market import kLong
 
 
-def zoneText(zone) -> str:
-    '位的一行描述; 低点翻成阻力/高点翻成支撑时标"翻"'
-    flip = ' 翻' if zone.side != ('S' if zone.kind == 'L' else 'R') else ''
-    return (f"{zone.side}[{zone.tf}] {zone.low:.1f}~{zone.high:.1f} "
-            f"触{zone.touches} {'新' if zone.state == 'fresh' else '破'}{flip}")
-
-
 def planText(plan, price: float) -> str:
-    '一行剧本: 方向 / 入场参考 / 结构止损 / 多阶段止盈 / 依据哪个位'
-    riskPct = abs(plan.stopPrice - plan.entry) / plan.entry if plan.entry else 0.0
-    ladder = ' → '.join(f'{target.price:.1f}({target.source})' for target in plan.stages)
-    return (f"{plan.planId:<13} {plan.side:<4} {plan.mode:<8} 入场≈{plan.entry:.1f} "
-            f"止损{plan.stopPrice:.1f}({riskPct:.2%}) 目标 {ladder} "
-            f"首段{plan.rr:.2f}R(参考) 现价{price:.1f} 距{(plan.poi.mid - price) / price:+.2%} "
-            f"依据{zoneText(plan.poi)}")
+    '一行反转计划: 状态 / 入场区 / 流动性 / 止损 / 对侧POI主目标'
+    pair = plan.pair
+    return (f"{pair.id[:24]} {plan.side:<4} {plan.state:<20} "
+            f"回收{pair.reclaimPrice:.1f} 失效{plan.invalidatePrice:.1f} "
+            f"止损{plan.stopPrice:.1f} 目标{plan.targetPrice:.1f} "
+            f"流动[{pair.entryLiquidity.low:.1f},{pair.entryLiquidity.high:.1f}] 现价{price:.1f}")
 
 
-def triggerText(plan, subtype: str, bar, prev, score: float, parts: dict) -> str:
-    '1m 触发: 哪根 K 线、什么形态、各因子得分'
-    detail = ' '.join(f'{name}={value:+.2f}' for name, value in parts.items())
-    return (f"[触发] {plan.planId} {subtype} 1m H={bar['high']:.1f} L={bar['low']:.1f} "
-            f"C={bar['close']:.1f}(收位{bar['close_pos']:.2f}) 前H={prev['high']:.1f} 前L={prev['low']:.1f} "
-            f"RVOL={bar['rvol_pct']:.0%} 区间=[{plan.poi.low:.1f},{plan.poi.high:.1f}] 得分={score:.2f} {detail}")
+def triggerText(plan, subtype: str, bar, price: float) -> str:
+    return (f"[触发] {plan.pair.id[:24]} {subtype} 1m H={bar['high']:.1f} L={bar['low']:.1f} "
+            f"C={bar['close']:.1f} R={plan.riskFactor:.2f} 现价{price:.1f}")
 
 
-def openText(plan, entry: float, stop: float, order: dict, score: float) -> str:
-    '开仓: 实际成交价 / 止损 / 止盈阶梯 / RR / 仓位与风险'
-    risk = abs(entry - stop)
+def openText(plan, entry: float, order: dict, factor: float) -> str:
+    risk = abs(entry - plan.stopPrice)
     riskPct = risk / entry if entry else 0.0
     riskU = order['notional'] * riskPct
-    ladder = ' → '.join(f'{target.price:.1f}' for target in plan.stages)
-    return (f"[开仓] {plan.planId} {plan.side} {entry:.1f} 止损{stop:.1f}({riskPct:.2%}) "
-            f"目标{ladder} RR={order['rr']:.2f} 名义{order['notional']:.0f} "
-            f"风险{riskU:.1f}U 杠杆{order['lv']}x 得分{score:.2f} 依据={plan.mode}@{zoneText(plan.poi)}")
+    return (f"[开仓] {plan.pair.id[:24]} {plan.side} {entry:.1f} 止损{plan.stopPrice:.1f} "
+            f"({riskPct:.2%}) 目标{plan.targetPrice:.1f} RR={order['rr']:.2f} "
+            f"名义{order['notional']:.0f} 风险{riskU:.1f}U 杠杆{order['lv']}x "
+            f"风险系数{factor:.2f} state={plan.state}")
 
 
 def closeText(reason: str, pos, price: float, r: float, pnl: float, heldSec: float, detail: str = '') -> str:
-    '平仓: 原因 / 方向 / 开仓价 / 平仓价 / 价差 / R / 净额 / 持仓时长'
     held = f'{heldSec / 3600:.1f}h' if heldSec >= 3600 else f'{heldSec / 60:.0f}min'
     move = (price - pos.entryPrice) * (1 if pos.plan.side == kLong else -1)
     return (f"[平仓] {reason} {pos.plan.side} 开{pos.entryPrice:.1f}→平{price:.1f} "

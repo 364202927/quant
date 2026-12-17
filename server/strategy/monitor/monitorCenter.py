@@ -234,9 +234,9 @@ class monitorCenter(baseCTA):
         if not liq and not depth:
             return None
         heatEnd = self._heatStatus(exName, symbol, None)[1]
-        log(f"[grid] {coin} start={start} end={end} interval={interval}s heatEnd={heatEnd} "
-            f"liqCells={len(liq['cells']) if liq else 0} "
-            f"depthCells={len(depth['bid']) + len(depth['ask']) if depth else 0}")
+        # log(f"[grid] {coin} start={start} end={end} interval={interval}s heatEnd={heatEnd} "
+        #     f"liqCells={len(liq['cells']) if liq else 0} "
+        #     f"depthCells={len(depth['bid']) + len(depth['ask']) if depth else 0}")
         return {'grid': True, 'start': int(start.value // 10 ** 9), 'end': int(end.value // 10 ** 9),
                 'liq': liq, 'depth': depth, 'heatEnd': heatEnd}
 

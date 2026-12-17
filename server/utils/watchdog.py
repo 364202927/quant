@@ -30,8 +30,8 @@ class watchdog(extInterface):
             lag = loop.time() - t0 - kCheckInterval
             if lag > self._threshold:
                 self._blocks += 1
-                warn(f"[watchdog] 事件循环阻塞 {lag:.2f}s (阈值 {self._threshold}s),"
-                     f"排查同步IO/CPU密集调用")
+                # warn(f"[watchdog] 事件循环阻塞 {lag:.2f}s (阈值 {self._threshold}s),"
+                #      f"排查同步IO/CPU密集调用")
             # if self._heartbeat <= 0 or loop.time() - lastBeat < self._heartbeat:
             #     continue
             # lastBeat = loop.time()

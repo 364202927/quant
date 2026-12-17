@@ -291,7 +291,14 @@ def writeFile(data, pathFile, model='w'):
         else:
             data.to_excel(pathFile, engine='openpyxl', index=False)
     def _parquet():
-        data.to_parquet(pathFile, engine='pyarrow', compression='snappy')
+        # 先写同目录临时文件再原子替换: 避免写入中途被读/被中断留下损坏文件
+        tmpPath = f"{pathFile}.{uuid.uuid4().hex}.tmp"
+        try:
+            data.to_parquet(tmpPath, engine='pyarrow', compression='snappy')
+            os.replace(tmpPath, pathFile)
+        finally:
+            if os.path.exists(tmpPath):
+                os.remove(tmpPath)
     def _csv():
         data.to_csv(pathFile, index=False)
     result = switchFn({

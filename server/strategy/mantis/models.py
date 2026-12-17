@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from server.market import kLong
+from server.strategy.mantis.planState import PlanState
 
 if TYPE_CHECKING:  # POI 数据结构由 trend.poi 指标定义, 这里只做类型标注
     from server.indicators.trend.poi import PoiZone
@@ -54,7 +55,9 @@ class Trigger:
 
 @dataclass
 class HoldingPos:
-    plan: Playbook
+    '新方案的持仓: plan 是 PlanState, stages 为目标价阶梯'
+
+    plan: PlanState
     entryPrice: float
     stopPrice: float
     riskUnit: float
@@ -67,6 +70,13 @@ class HoldingPos:
     entryFunding: float = 0.5        # 开仓时的资金费率分位, 只在"转向极端"时离场
     entryPImb: float = 0.0           # 开仓时的1h顺向失衡, 只在"反向增仓"新出现时离场
     entryDOi: float = 0.0
+    riskFactor: float = 1.0
+    totalRisk: float = 0.0
+    addCount: int = 0
+    stressReduced: bool = False
+    initialRisk: float = 0.0
+    addSignalAt: float = 0.0
+    lastAddAt: float = 0.0
 
     def rMult(self, price: float) -> float:
         '当前浮盈折算成 R 倍数(1R = 开仓时的止损距离)'

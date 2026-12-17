@@ -18,13 +18,14 @@ const MIN_HEIGHT_PX = 2;
 const LABEL_MIN_HEIGHT_PX = 12;
 const LABEL_MIN_WIDTH_PX = 48;
 const LABEL_FONT = "10px Inter, sans-serif";
+const LABEL_COLOR = "#ffffff";
 
 function formatPrice(value: number): string {
   const digits = value >= 1000 ? 0 : value >= 1 ? 2 : 4;
   return value.toFixed(digits);
 }
 
-/** POI 水平位矩形: 从区间起始K线画到当前右边缘, 按周期着色 */
+/** POI 水平位矩形: 从区间起始K线画到最后一根K线右边缘, 阻力蓝/支撑黄各50%透明 */
 export class PoiZonePrimitive implements ISeriesPrimitive<Time> {
   private readonly series: ISeriesApi<"Candlestick">;
   private readonly resolveBar: BarResolver;
@@ -74,7 +75,7 @@ export class PoiZonePrimitive implements ISeriesPrimitive<Time> {
     zone: PoiZone,
     priceRange: PriceRange,
   ): void {
-    const colors = poiColors[zone.tf];
+    const colors = poiColors[zone.side];
     if (!colors) return;
     if (zone.high < priceRange.from || zone.low > priceRange.to) return;
     const highY = this.series.priceToCoordinate(zone.high);
@@ -85,25 +86,35 @@ export class PoiZonePrimitive implements ISeriesPrimitive<Time> {
     const height = Math.max(rawHeight, MIN_HEIGHT_PX);
     const top = Math.min(highY, lowY) - (height - rawHeight) / 2;
     const left = Math.min(this.xOf(zone.startAt), width);
-    if (left >= width) return;
+    const right = this.rightEdge(width);
+    if (left >= right) return;
+    const boxWidth = right - left;
 
     context.fillStyle = colors.fill;
-    context.fillRect(left, top, width - left, height);
+    context.fillRect(left, top, boxWidth, height);
     context.strokeStyle = colors.line;
     context.lineWidth = 1;
     context.setLineDash(zone.side === "R" ? [4, 3] : []);
-    context.strokeRect(left + 0.5, top + 0.5, Math.max(width - left - 1, 0), Math.max(height - 1, 0));
+    context.strokeRect(left + 0.5, top + 0.5, Math.max(boxWidth - 1, 0), Math.max(height - 1, 0));
     context.setLineDash([]);
-    if (height < LABEL_MIN_HEIGHT_PX || width - left < LABEL_MIN_WIDTH_PX) return;
-    context.fillStyle = colors.line;
+    if (height < LABEL_MIN_HEIGHT_PX || boxWidth < LABEL_MIN_WIDTH_PX) return;
+    context.fillStyle = LABEL_COLOR;
     context.font = LABEL_FONT;
+    context.textAlign = "center";
     context.textBaseline = "middle";
     const side = zone.side === "S" ? "支撑" : "阻力";
+    const tierLabel = zone.tier === "SECONDARY" ? "次级" : "1D";
     context.fillText(
-      `${zone.tf} ${side} ${formatPrice(zone.low)}~${formatPrice(zone.high)}`,
-      left + 4,
+      `${tierLabel} ${side} ${formatPrice(zone.low)}~${formatPrice(zone.high)}`,
+      left + boxWidth / 2,
       top + height / 2,
     );
+  }
+
+  /** 最后一张K线的右边缘; 最后一根不在视口内时退回视口右边缘 */
+  private rightEdge(width: number): number {
+    const last = this.resolveBar(Number.MAX_SAFE_INTEGER);
+    return last ? Math.min(last.x1, width) : width;
   }
 
   /** 起始时间 → x 像素; 早于已加载数据或 Fib 位(startAt=0)从左边画起 */
