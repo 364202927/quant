@@ -16,6 +16,17 @@ class Wall:
 
 
 @dataclass(frozen=True)
+class WallChange:
+    '同一价格挂单相对上一快照的缩减; 只说明挂单消失, 不判断真实意图'
+
+    price: float
+    side: str
+    previous: float
+    current: float
+    changePct: float
+
+
+@dataclass(frozen=True)
 class DepthFeatures:
     '1m 原始盘口特征; 只做风险/证据, 不直接决定方向'
 
@@ -30,6 +41,7 @@ class DepthFeatures:
     wallPull: float
     depthDrop: float
     samples: int
+    wallChanges: tuple[WallChange, ...] = ()
 
     @property
     def valid(self) -> bool:
@@ -83,14 +95,15 @@ class orderbookEvidence(baseIndicators):
         current = bidDepth + askDepth
         prior = prevTotal
         ratio = current / prior if prior > 0 else 0.0
-        pull = self._wallPull(prevBids, prevAsks, bids, asks, mid, band)
+        changes = self._wallChanges(prevBids, prevAsks, bids, asks, mid, band)
+        pull = max((change.changePct for change in changes), default=0.0)
         stamp = snapshotAt or self._fallbackTime(frame, pos)
         spread = (min(asks) - max(bids)) / mid * 10000
         return DepthFeatures(
             snapshotAt=stamp, mid=mid, spreadBps=max(spread, 0.0),
             bidDepth=bidDepth, askDepth=askDepth,
             imbalance=(bidDepth - askDepth) / current if current > 0 else 0.0,
-            depthRatio=ratio, walls=walls, wallPull=pull,
+            depthRatio=ratio, walls=walls, wallPull=pull, wallChanges=changes,
             depthDrop=max(0.0, 1.0 - ratio) if ratio > 0 else 0.0,
             samples=len(snaps))
 
@@ -122,9 +135,10 @@ class orderbookEvidence(baseIndicators):
         return tuple(walls)
 
     @staticmethod
-    def _wallPull(prevBids: dict[float, float], prevAsks: dict[float, float],
-                  bids: dict[float, float], asks: dict[float, float], mid: float, band: float) -> float:
-        pulled = 0.0
+    def _wallChanges(prevBids: dict[float, float], prevAsks: dict[float, float],
+                     bids: dict[float, float], asks: dict[float, float],
+                     mid: float, band: float) -> tuple[WallChange, ...]:
+        changes = []
         for side, previous, current in (('bid', prevBids, bids), ('ask', prevAsks, asks)):
             for price, value in previous.items():
                 if abs(price - mid) > band or value <= 0:
@@ -134,9 +148,12 @@ class orderbookEvidence(baseIndicators):
                 if side == 'ask' and mid >= price:
                     continue
                 now = current.get(price, 0.0)
-                if now <= value * 0.25:
-                    pulled = max(pulled, 1.0 - now / value)
-        return pulled
+                if now >= value:
+                    continue
+                changes.append(WallChange(price=price, side=side, previous=value,
+                                          current=now, changePct=1.0 - now / value))
+        changes.sort(key=lambda item: item.changePct, reverse=True)
+        return tuple(changes)
 
     @staticmethod
     def _fallbackTime(frame: pd.DataFrame, pos: int) -> float:

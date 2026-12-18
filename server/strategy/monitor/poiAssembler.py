@@ -19,24 +19,29 @@ def buildReactionPairs(parents: tuple[PoiZone, ...], secondaries: tuple[PoiZone,
                        lowerPools: tuple[LiquidityPool, ...],
                        blocks: tuple[OrderBlock, ...], price: float,
                        atr1d: float, atr4h: float) -> tuple[tuple[PoiPair, ...], tuple[PoiZone, ...], tuple[str, ...]]:
-    '现价两侧各生成一张剧本: 最近支撑做多, 最近阻力做空, 目标取反应端另一侧最近POI'
+    '现价两侧最近的支撑/阻力各生成多空两张剧本; 目标取当前方向上的下一层POI'
     reactions = tuple(zone for zone in (*parents, *secondaries) if zone.state == 'fresh')
     if not any(zone.tier == 'PRIMARY' for zone in parents):
         return (), (), ('NO_1D_POI',)
     supports, resistances = reactionLists(reactions, price)
     pairs, active, warnings = [], [], []
-    for side, zones, opposite in (('S', supports, resistances), ('R', resistances, supports)):
-        label = kLong if side == 'S' else kShort
-        reaction, parent, targets, reason = _selectReaction(side, zones, opposite, parents)
-        if reason:
-            warnings.append(f'{label}:{reason}')
-            continue
-        pair = _buildPair(reaction, parent, targets, pools1d, lowerPools, blocks, atr1d, atr4h)
-        if isinstance(pair, str):
-            warnings.append(f'{label}:{pair}')
-            continue
-        pairs.append(pair)
-        active.append(reaction)
+    selected = [zones[0] for zones in (supports, resistances) if zones]
+    activeKeys = set()
+    for reaction in selected:
+        for side, targetZones in ((kLong, resistances), (kShort, supports)):
+            parent, targets, reason = _selectReaction(reaction, parents, targetZones, side == kLong)
+            if reason:
+                warnings.append(f'{side}:{reason}')
+                continue
+            pair = _buildPair(reaction, parent, targets, pools1d, lowerPools, blocks,
+                              atr1d, atr4h, side)
+            if isinstance(pair, str):
+                warnings.append(f'{side}:{pair}')
+                continue
+            pairs.append(pair)
+            if reaction.key not in activeKeys:
+                active.append(reaction)
+                activeKeys.add(reaction.key)
     return tuple(pairs), tuple(active), tuple(warnings)
 
 
@@ -46,20 +51,17 @@ def reactionLists(reactions: tuple[PoiZone, ...],
     return (_sortedSide(reactions, price, 'S'), _sortedSide(reactions, price, 'R'))
 
 
-def _selectReaction(side: str, zones: tuple[PoiZone, ...], opposite: tuple[PoiZone, ...],
-                    parents: tuple[PoiZone, ...]) -> tuple[PoiZone | None, PoiZone | None,
-                                                           tuple[PoiZone, ...], str]:
-    if not zones:
-        return None, None, (), 'NO_REACTION'
-    selected = zones[0]
+def _selectReaction(selected: PoiZone, parents: tuple[PoiZone, ...],
+                    candidates: tuple[PoiZone, ...], long: bool) -> tuple[
+                        PoiZone | None, tuple[PoiZone, ...], str]:
     parent = _parentOf(selected, parents)
     if parent is None:
-        return None, None, (), 'NO_1D_PARENT'
-    targets = tuple(zone for zone in opposite
-                    if (zone.low > selected.high if side == 'S' else zone.high < selected.low))
+        return None, (), 'NO_1D_PARENT'
+    targets = tuple(zone for zone in candidates
+                    if (zone.low > selected.high if long else zone.high < selected.low))
     if not targets:
-        return None, None, (), 'NO_OPPOSITE_POI'
-    return selected, parent, targets, ''
+        return None, (), 'NO_TARGET_POI'
+    return parent, targets, ''
 
 
 def _parentOf(selected: PoiZone, parents: tuple[PoiZone, ...]) -> PoiZone | None:
@@ -168,12 +170,14 @@ def nextTargets(pools: tuple[LiquidityPool, ...], side: str, price: float,
 
 def _buildPair(selected: PoiZone, parent: PoiZone, targetPois: tuple[PoiZone, ...],
                pools1d: tuple[LiquidityPool, ...], lowerPools: tuple[LiquidityPool, ...],
-               blocks: tuple[OrderBlock, ...], atr1d: float, atr4h: float) -> PoiPair | str:
-    side = kLong if selected.side == 'S' else kShort
+               blocks: tuple[OrderBlock, ...], atr1d: float, atr4h: float,
+               side: str) -> PoiPair | str:
+    entrySide = kLong if selected.side == 'S' else kShort
     useLower = selected.tier == 'SECONDARY'
     pools = lowerPools if useLower else pools1d
     atr = (atr4h or atr1d) if useLower else atr1d
-    entry = _entryLiquidity(selected, pools, side, atr * (kLocalLiquidityAtr if useLower else kMaxLiquidityAtr))
+    entry = _entryLiquidity(selected, pools, entrySide,
+                            atr * (kLocalLiquidityAtr if useLower else kMaxLiquidityAtr))
     if entry is None:
         return 'NO_LOCAL_LIQUIDITY' if useLower else 'NO_LIQUIDITY'
     obs = tuple(ob for ob in blocks
@@ -192,6 +196,8 @@ def _buildPair(selected: PoiZone, parent: PoiZone, targetPois: tuple[PoiZone, ..
 def _secondaryCandidate(parent: PoiZone, zone: PoiZone, price: float, atr: float,
                         pools: tuple[LiquidityPool, ...], origin: float) -> bool:
     if zone.state != 'fresh':
+        return False
+    if zone.side != parent.side:
         return False
     if (zone.lastAt or zone.startAt) <= origin:
         return False

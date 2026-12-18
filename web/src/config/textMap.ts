@@ -22,8 +22,3 @@ export const TEXT_MAP = {
 
 
 } as const
-
-// 获取文本的辅助函数
-export function getText(key: keyof typeof TEXT_MAP): string {
-  return TEXT_MAP[key]
-}

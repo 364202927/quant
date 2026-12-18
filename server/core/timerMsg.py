@@ -114,6 +114,11 @@ class timerMgr:
             self.addSchedule(tk, taskId)
 
     async def run(self):
+        '常驻调度: 处理完一批继续等待下一批, 由 launcher 模块监督'
+        while True:
+            await self._runOnce()
+
+    async def _runOnce(self):
         if not self.__heap:
             await asyncio.sleep(1)
             return

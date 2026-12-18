@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "lightweight-charts": "^5.2.1",
+    "lightweight-charts-drawing": "^0.6.2"
+  }
+}

@@ -54,14 +54,10 @@ def _ctaBufs(both: bool) -> tuple[str, ...]:
 def _ctaBase(tag: str, cat: str, *msgs, both: bool, notify: bool) -> None:
     _logBase(tag, *msgs, bufTypes=_ctaBufs(both), notify=notify, cat=cat)
 def ctaLog(*msgs, both: bool = False, notify: bool = False) -> None:
-    '普通策略日志(默认白色)'
     _ctaBase(kLog, kCatLog, *msgs, both=both, notify=notify)
 def ctaSignal(*msgs, both: bool = False, notify: bool = False) -> None:
-    '信号日志: 剧本/就位/触发/结构位等'
     _ctaBase(kLog, kCatSignal, *msgs, both=both, notify=notify)
 def ctaOrder(*msgs, both: bool = False, notify: bool = False) -> None:
-    '订单日志: 开仓/平仓/止盈等成交与仓位动作'
     _ctaBase(kLog, kCatOrder, *msgs, both=both, notify=notify)
 def ctaErr(*msgs, both: bool = False, notify: bool = False) -> None:
-    '错误日志: 原 ctaWarn + ctaErr 统一归入错误'
     _ctaBase(kError, kCatError, *msgs, both=both, notify=notify)

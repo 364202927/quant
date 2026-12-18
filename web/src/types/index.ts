@@ -34,28 +34,6 @@ export interface PoiZone {
   touches?: number
 }
 
-export interface PoiLiquidityPool {
-  id: string
-  low: number
-  high: number
-  mid: number
-  side: string
-  tf: string
-  source: string
-  estimated: boolean
-  state: string
-}
-
-export interface PoiPair {
-  id: string
-  side: string
-  state: string
-  reaction: PoiZone
-  entryLiquidity: PoiLiquidityPool
-  targetPois: PoiZone[]
-  createdAt?: number
-}
-
 export interface RiskContext {
   trend1d: string
   riskState: string
@@ -99,17 +77,6 @@ export interface Order {
   timestamp: number
 }
 
-// 回测订单
-export interface BacktestOrder {
-  id: string
-  time: string
-  symbol: string
-  side: TradeSide
-  price: number
-  amount: number
-  profit: number
-}
-
 export interface BacktestTrade {
   behavior: TradeSide
   lv: number
@@ -125,13 +92,6 @@ export interface BacktestTradeRecord {
   dir: 'SHORT' | 'LONG' | string
   symbol?: string
   trades: BacktestTrade[]
-}
-
-export interface BacktestTradeRow extends BacktestTrade {
-  id: string
-  type: string
-  dir: string
-  label: string
 }
 
 // 菜单项

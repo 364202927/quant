@@ -1,25 +1,34 @@
 from dataclasses import dataclass, field, replace
 import asyncio
-import math
 import time
+import pandas as pd
 from server.indicators.baseIndicators import lastValue, toFrame
 from server.indicators.trend.poi import PoiZone
 from server.indicators.trend.liquidityPool import LiquidityPool
 from server.indicators.trend.marketStructure import StructureEvent
 from server.indicators.trend.orderBlock import OrderBlock
 from server.market import eMarketId
-from server.strategy.base.riskPolicy import RiskSignals, classifyRisk
 from server.strategy.base.contractCTA import contractCTA
-from server.strategy.monitor.poiModels import PoiPair, RiskContext
+from server.strategy.monitor.candlePattern import detectClosedPatterns
+from server.strategy.monitor.liquidityMonitor import (LiquidityInput,
+                                                       liquidityMonitor)
+from server.strategy.monitor.poiModels import (CandleTag, LiquidityEvent, PoiPair,
+                                               PoiScript, PoolSweep, RiskContext,
+                                               VpContext)
 from server.strategy.monitor.poiAssembler import reactionLists
+from server.strategy.monitor.poiReport import (candleTagText, monitorEventText,
+                                               scriptGenerationText)
+from server.strategy.monitor.poiScript import buildScript, entryBand
 from server.strategy.monitor.structureBuilder import StructureData, structureBuilder
-from server.utils import ctaSignal, ctaErr, evtReturn, kEvt_Market, spot, swapU, warn
+from server.strategy.monitor.vpContext import buildVpContext
+from server.utils import ctaSignal, ctaLog, ctaErr, evtReturn, kEvt_Market, pdData, spot, swapU, warn
 
 # 更新组: 触发周期 -> 本次要重新提取的 K线周期
 kGroups = {'1d': ('1W', '1D'), '4h': ('4h',), '1h': ('1h',)}
 kTfs = tuple(tf for group in kGroups.values() for tf in group)
 kFetch = {'1W': 1825, '1D': 1825, '4h': 730, '1h': 180}   # 本地 5m 重采样后按天裁剪
 kMinBars = {'1W': 30, '1D': 30, '4h': 20, '1h': 20}
+kIntervalSeconds = {'1W': 604800, '1D': 86400, '4h': 14400, '1h': 3600, '5m': 300}
 kShowZones = 2        # web 展示: 每个周期每个方向取距现价最近的条数
 
 
@@ -55,12 +64,20 @@ class PoiSnapshot:
     trend1d: str = ''
     generationState: str = ''
     lastGenerationAt: float = 0.0
+    close1h: float = 0.0
+    close1hAt: float = 0.0
+    scripts: tuple[PoiScript, ...] = ()
+    liquidityEvents: tuple[LiquidityEvent, ...] = ()
+    sweeps: tuple[PoolSweep, ...] = ()
+    vp4h: VpContext = field(default_factory=VpContext)
+    candleTags: tuple[CandleTag, ...] = ()
 
 
 class poiSentinel(contractCTA):
     """水平位哨兵: 1D/4H/1H 提取平行高低点, 只发布合格1D/次级POI
 
-    1H 收盘按现价两侧最近支撑/阻力各生成一张剧本(多/空), 对侧取最近POI目标; 生成失败必须 warn;
+    1H 收盘对现价两侧最近支撑/阻力各生成多空两张剧本, 共四张; 由执行层按条件二选一;
+    目标取当前方向上的下一层POI; 生成失败必须 warn;
     角色由本周期收盘价决定, 盘中价格穿越不改角色。
     """
 
@@ -81,7 +98,6 @@ class poiSentinel(contractCTA):
             'cvd': 'volume.cvd',
             'funding': 'other.fundingBasis',
             'orderFlow': 'other.orderFlow',
-            'orderbook': 'other.orderbookEvidence',
             'oi': 'volume.openInterest'})
         self.poi.delimit()
         self.kLine.delimit(self.EX_NAME, [self.perpSym, self.spotSym], enableOf=True)
@@ -106,6 +122,14 @@ class poiSentinel(contractCTA):
         self._lastGenerationAt = 0.0
         self._macro, self._vp, self._fibUp, self._fibDown = 'RANGE', (0.0, 0.0, 0.0), (), ()
         self._funding = 0.5
+        self._monitor = liquidityMonitor()
+        self._scripts: tuple[PoiScript, ...] = ()
+        self._scriptCache: dict[tuple, PoiScript] = {}
+        self._liquidityEvents: tuple[LiquidityEvent, ...] = ()
+        self._sweeps: tuple[PoolSweep, ...] = ()
+        self._vp4h = VpContext()
+        self._candleTags: tuple[CandleTag, ...] = ()
+        self._candleSignature: tuple = ()
         for key in kGroups:
             await getattr(self, f'update_{key}')('load', key)
 
@@ -125,46 +149,70 @@ class poiSentinel(contractCTA):
             self._publish(price)
 
     async def _refreshRisk(self) -> None:
-        '1m 风险上下文: 5m OI/真实强平 + 1m 原始盘口; 不修改结构/不产生入场信号'
+        '1m 风险/流动性监控: 5m OI/强平 + 1m 盘口/池扫; 不修改结构/不产生入场信号'
         price = self._latestPrice()
         if price is None:
             self._risk = RiskContext(trend1d=self._structure.trend1d, riskState='DATA_BLIND',
                                      fundingPct=self._funding, dataOk=False, snapshotAt=time.time())
+            self._liquidityEvents = ()
+            self._sweeps = ()
+            ctaLog('[流动性] DATA_BLIND 最新价缺失')
             return
         try:
             of5 = await self.kLine.getOrderFlow(self.perpSym, timeFrame='5m')
             heat = await self.orderFlow.getHeat(self.perpSym)
+            candles = await self.kLine.getCandles(self.perpSym, timeFrame='1m')
         except (RuntimeError, OSError, asyncio.TimeoutError) as exception:
-            ctaErr(f'[poiSentinel] 风险数据读取失败: {exception}')
+            ctaErr(f'[poiSentinel] 风险数据读取失败 price={price:.2f}: {exception}')
             self._risk = RiskContext(trend1d=self._structure.trend1d, riskState='DATA_BLIND',
                                      fundingPct=self._funding, dataOk=False, snapshotAt=time.time())
+            self._liquidityEvents = ()
+            self._sweeps = ()
             return
-        if of5.empty() or heat.empty():
+        raw5 = self._dropForming(toFrame(of5), '5m')
+        if raw5.empty:
             self._risk = RiskContext(trend1d=self._structure.trend1d, riskState='DATA_BLIND',
                                      fundingPct=self._funding, dataOk=False, snapshotAt=time.time())
+            self._liquidityEvents = ()
+            self._sweeps = ()
+            ctaLog(f'[流动性] DATA_BLIND 5m已收盘数据为空 price={price:.2f}')
             return
-        df5 = toFrame(of5.getIndicators(self.atr))
+        df5 = toFrame(pdData(data=raw5, style='copy').getIndicators(self.atr))
         self.oi.apply(df5)
-        atr5m = self._num(df5, 'atr')
-        close = df5['close'].astype(float)
-        moveAtr = abs(close.iloc[-1] - close.shift(3).iloc[-1]) / atr5m if atr5m > 0 and len(close) > 3 else 0.0
-        oiCascade = bool(df5.get('oi_cascade', False).iloc[-1]) if 'oi_cascade' in df5 else False
-        liqLong, liqShort = self._last(df5, 'liq_long_vol'), self._last(df5, 'liq_short_vol')
-        liqRatio = self._liqRatio(df5, liqLong + liqShort)
-        depth = self.orderbook.features(toFrame(heat), self._atr.get('1h', 0.0))
-        dataOk = depth.valid and not df5.empty
-        riskState = classifyRisk(RiskSignals(
-            fundingPct=self._funding, oiCascade=oiCascade, moveAtr=moveAtr,
-            liqRatio=liqRatio, depthDrop=depth.depthDrop, dataOk=dataOk))
-        alerts = tuple(name for name, hit in (
-            ('FUNDING_EXTREME', self._funding >= 0.95 or self._funding <= 0.05),
-            ('OI_CASCADE', oiCascade), ('DEPTH_DROP', depth.depthDrop >= 0.35),
-            ('WALL_PULL', depth.wallPull >= 0.5), ('LIQ_SPIKE', liqRatio >= 2.0)) if hit)
-        self._risk = RiskContext(
-            trend1d=self._structure.trend1d, riskState=riskState, fundingPct=self._funding,
+        frame1m = self._closed1m(candles)
+        scan = self._monitor.scan(LiquidityInput(
+            frame5=df5, heat=toFrame(heat), frame1m=frame1m,
+            pools=self._structure.pools, price=price, atr=self._atr.get('1h', 0.0),
+            fundingPct=self._funding,
             fundingAge=time.time() - self._fundingAt if self._fundingAt else 0.0,
-            oiCascade=oiCascade, actualLiqLong=liqLong, actualLiqShort=liqShort,
-            depth=depth, alerts=alerts, snapshotAt=time.time(), dataOk=dataOk)
+            trend1d=self._structure.trend1d, now=time.time()))
+        self._risk = scan.risk
+        self._liquidityEvents = scan.events
+        self._sweeps = scan.sweeps
+        # if scan.events:
+        #     ctaLog(monitorEventText(scan.events, price))
+
+    @staticmethod
+    def _closed1m(pdObj) -> pd.DataFrame:
+        frame = toFrame(pdObj)
+        if frame.empty or 'candle_begin_time' not in frame.columns:
+            return frame
+        last = pd.Timestamp(frame['candle_begin_time'].iloc[-1])
+        now = pd.Timestamp.now(tz='UTC').tz_localize(None)
+        if last + pd.Timedelta(seconds=60) > now:
+            return frame.iloc[:-1].reset_index(drop=True)
+        return frame
+
+    @staticmethod
+    def _dropForming(frame: pd.DataFrame, tf: str) -> pd.DataFrame:
+        seconds = kIntervalSeconds.get(tf)
+        if frame.empty or not seconds or 'candle_begin_time' not in frame.columns:
+            return frame
+        last = pd.Timestamp(frame['candle_begin_time'].iloc[-1])
+        now = pd.Timestamp.now(tz='UTC').tz_localize(None)
+        if last + pd.Timedelta(seconds=seconds) > now:
+            return frame.iloc[:-1].reset_index(drop=True)
+        return frame
 
     async def _update(self, key: str) -> None:
         '取本地 5m 重采样 K线 -> 提取本组水平位 ->(1d)宏观/趋势/Fib -> 资金费率 -> 发布'
@@ -179,7 +227,14 @@ class poiSentinel(contractCTA):
                     warn(f'[POI] 1H生成跳过: {tf} K线不足 {pdObj.size()}<{kMinBars[tf]}')
                 ctaErr(f'[poiSentinel] {tf} K线不足: {pdObj.size()}<{kMinBars[tf]}, 跳过本轮')
                 return
-            frame = toFrame(pdObj.getIndicators(self.atr, self.ms))
+            raw = self._dropForming(toFrame(pdObj), tf)
+            if raw.empty:
+                if key == '1h':
+                    self._lastGenerationAt = time.time()
+                    self._generationState = f'WARN:KLINE_SHORT:{tf}'
+                    warn(f'[POI] 1H生成跳过: {tf} 去掉未收盘后无数据')
+                return
+            frame = toFrame(pdData(data=raw, style='copy').getIndicators(self.atr, self.ms))
             frames[tf] = frame
             self._frames[tf] = frame
             barTs = frame['candle_begin_time'].iloc[-1]
@@ -246,6 +301,15 @@ class poiSentinel(contractCTA):
                     activeReactions=self._structure.activeReactions,
                     warnings=() if self._structure.pairs else self._structure.warnings)
             self._structure = structure
+            if key in ('1h', '4h'):
+                atr4h = self._atr.get('4h') or self._atr.get('1D') or 0.0
+                self._vp4h = buildVpContext(self._frames.get('4h'), price, atr4h, time.time())
+                self._candleTags = self._candleTagsFor()
+                signature = tuple((tag.tf, tag.name, round(tag.at, 3)) for tag in self._candleTags)
+                if signature != self._candleSignature:
+                    self._candleSignature = signature
+                    if self._candleTags:
+                        ctaLog(candleTagText(self._candleTags, price))
         elif key == '1h':
             self._lastGenerationAt = time.time()
             self._generationState = 'WARN:STRUCTURE_NOT_READY'
@@ -253,43 +317,60 @@ class poiSentinel(contractCTA):
         self._publish(price)
 
     def _applyGeneration(self, structure: StructureData, price: float) -> StructureData:
-        oldIds = {pair.id for pair in self._structure.pairs}
-        structure = self._mergeActive(structure)
         self._lastGenerationAt = time.time()
-        if not structure.pairs:
-            reasons = structure.warnings or ('NO_PAIR',)
+        previousIds = {script.id for script in self._scripts}
+        atr = self._atr.get('4h') or self._atr.get('1D') or 0.0
+        activeKeys = {self._scriptKey(pair) for pair in structure.pairs}
+        for key in list(self._scriptCache):
+            if key not in activeKeys:
+                self._scriptCache.pop(key, None)
+        scriptWarnings = []
+        validScripts = []
+        for pair in structure.pairs:
+            key = self._scriptKey(pair)
+            script = self._scriptCache.get(key)
+            if script is None:
+                script, reason = buildScript(pair, atr, time.time())
+                if script is None:
+                    low, high = entryBand(pair)
+                    scriptWarnings.append(
+                        f'{pair.side}:{reason} band=[{low:.2f},{high:.2f}] '
+                        f'targets={len(pair.targetPois)}')
+                    continue
+                self._scriptCache[key] = script
+            validScripts.append(script)
+        scripts = tuple(validScripts)
+        newIds = {script.id for script in scripts} - previousIds
+        removed = previousIds - {script.id for script in scripts}
+        warnings = tuple(structure.warnings) + tuple(scriptWarnings)
+        warnings += tuple(f'REMOVED:{scriptId[:16]}' for scriptId in sorted(removed))
+        structure = replace(structure, warnings=warnings)
+        self._scripts = scripts
+        if not scripts:
+            reasons = warnings or ('NO_PAIR',)
             self._generationState = 'WARN:' + ','.join(reasons)
-            for reason in reasons:
-                warn(f'[POI] 1H无可用POI {reason} price={price:.1f}')
-            return structure
-        newPairs = tuple(pair for pair in structure.pairs if pair.id not in oldIds)
-        self._generationState = 'GENERATED' if newPairs else 'ACTIVE'
-        for pair in newPairs:
-            ctaSignal(f'[POI] 1H剧本 {self._scriptText(pair, price)}')
+        else:
+            self._generationState = 'GENERATED' if newIds else 'ACTIVE'
+        ctaSignal(scriptGenerationText(scripts, warnings, price, len(newIds)))
         return structure
 
-    def _mergeActive(self, structure: StructureData) -> StructureData:
-        '多空各自延续: 反应端仍有效的方向保留旧剧本, 失效/消耗后才切到新目标'
-        if not self._structure.pairs:
-            return structure
-        live = {zone.key for zone in structure.reactions}
-        kept = tuple(pair for pair in self._structure.pairs if pair.reaction.key in live)
-        if not kept:
-            return structure
-        keptSides = {pair.side for pair in kept}
-        added = tuple(pair for pair in structure.pairs if pair.side not in keptSides)
-        pairs = kept + added
-        return replace(structure, pairs=pairs,
-                       activeReactions=tuple(pair.reaction for pair in pairs), warnings=())
-
     @staticmethod
-    def _scriptText(pair: PoiPair, price: float) -> str:
-        tier = '次级' if pair.tier == 'SECONDARY' else '1D'
-        target = pair.targetPois[0]
-        return (f'{pair.side} 反应[{tier}] {pair.reaction.low:.1f}~{pair.reaction.high:.1f} '
-                f'目标 {target.low:.1f}~{target.high:.1f} '
-                f'流动性 {pair.entryLiquidity.low:.1f}~{pair.entryLiquidity.high:.1f} '
-                f'price={price:.1f}')
+    def _scriptKey(pair: PoiPair) -> tuple:
+        '缓存键包含完整入场几何和对侧目标, 目标变化必须重新生成剧本'
+        targets = tuple((zone.key, round(zone.low, 6), round(zone.high, 6))
+                        for zone in pair.targetPois)
+        return (pair.id, round(pair.reaction.low, 6), round(pair.reaction.high, 6),
+                round(pair.entryLiquidity.low, 6), round(pair.entryLiquidity.high, 6),
+                targets)
+
+    def _candleTagsFor(self) -> tuple[CandleTag, ...]:
+        zones = tuple(self._structure.reactions) + tuple(self._structure.pools)
+        tags = []
+        for tf in ('4h', '1h'):
+            frame = self._frames.get(tf)
+            if frame is not None:
+                tags.extend(detectClosedPatterns(frame, tf, zones, time.time()))
+        return tuple(tags)
 
     def _publish(self, price: float) -> None:
         '发布同一份共享快照; 风险刷新不改变结构 revision'
@@ -301,6 +382,11 @@ class poiSentinel(contractCTA):
         if changed:
             self._content = content
             self._rev += 1
+        frame1h = self._frames.get('1h')
+        close1h, close1hAt = 0.0, 0.0
+        if isinstance(frame1h, pd.DataFrame) and not frame1h.empty:
+            close1h = lastValue(frame1h, 'close')
+            close1hAt = float(pd.Timestamp(frame1h['candle_begin_time'].iloc[-1]).timestamp())
         self.publishState('poiSnapshot', PoiSnapshot(
             symbol=self.BASE_COIN, macroState=self._macro,
             atr1d=self._atr.get('1D', 0.0), atr4h=self._atr.get('4h', 0.0), vpPoc=self._vp[0],
@@ -312,7 +398,10 @@ class poiSentinel(contractCTA):
             pairs=self._structure.pairs, pools=self._structure.pools,
             blocks=self._structure.blocks, events=self._structure.events,
             risk=self._risk, trend1d=self._structure.trend1d,
-            generationState=self._generationState, lastGenerationAt=self._lastGenerationAt))
+            generationState=self._generationState, lastGenerationAt=self._lastGenerationAt,
+            close1h=close1h, close1hAt=close1hAt,
+            scripts=self._scripts, liquidityEvents=self._liquidityEvents, sweeps=self._sweeps,
+            vp4h=self._vp4h, candleTags=self._candleTags))
         if changed:
             self._log(price, reactions)
 
@@ -322,7 +411,7 @@ class poiSentinel(contractCTA):
                              for z in reactions))
         return (zones, self._macro, self._trend4h, tuple(round(v, 6) for v in self._vp),
                 self._fibUp, self._fibDown, tuple(p.id for p in self._structure.pairs),
-                self._structure.trend1d)
+                tuple(script.id for script in self._scripts), self._structure.trend1d)
 
     def _fib(self, df1d) -> tuple[tuple[float, ...], tuple[float, ...]]:
         '取最后一组已确认的日线摆动高低点做 Fib 外推'
@@ -375,7 +464,7 @@ class poiSentinel(contractCTA):
             tier = '次级' if zone.tier == 'SECONDARY' else '1D'
             parts.append(f'{tag}[{tier}] {zone.low:.1f}~{zone.high:.1f} '
                          f'中{zone.mid:.1f} 触{zone.touches}')
-        ctaSignal(f"[POI rev{self._rev}] price={price:.1f} {' | '.join(parts)}")
+        ctaSignal(f"[POI rev{self._rev}] last={price:.1f} {' | '.join(parts)}")
 
     @staticmethod
     def _calcTrend(frame) -> int:
@@ -392,27 +481,6 @@ class poiSentinel(contractCTA):
         if last < ema20.iloc[-1] < ema50.iloc[-1] and slope < 0:
             return -1
         return 0
-
-    @staticmethod
-    def _num(frame, col: str) -> float:
-        if col not in frame.columns or frame.empty:
-            return 0.0
-        value = float(frame[col].iloc[-1])
-        return value if math.isfinite(value) else 0.0
-
-    @staticmethod
-    def _last(frame, col: str) -> float:
-        return poiSentinel._num(frame, col)
-
-    @staticmethod
-    def _liqRatio(frame, current: float) -> float:
-        if current <= 0:
-            return 0.0
-        if 'liq_long_vol' not in frame.columns or 'liq_short_vol' not in frame.columns:
-            return 0.0
-        values = (frame['liq_long_vol'].fillna(0.0) + frame['liq_short_vol'].fillna(0.0)).astype(float)
-        base = values.iloc[-21:-1].median() if len(values) > 1 else 0.0
-        return current / base if base > 0 else 0.0
 
     def _latestPrice(self) -> float | None:
         return evtReturn(kEvt_Market, 'storageSubscribe', eMarketId['gcLatestPrice'], self.EX_NAME, self.perpSym)

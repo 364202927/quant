@@ -108,13 +108,14 @@ class structureBuilder:
                      price: float, atr4h: float, pools: tuple[LiquidityPool, ...],
                      close1h: float, close4h: float,
                      consumed: set[str] | None, reeval: bool) -> tuple[PoiZone, ...]:
-        out = []
-        for parent in parents:
+        out = {}
+        for parent in sorted(parents, key=lambda item: abs(item.mid - price)):
             zone = buildSecondary(parent, candidates, price, atr4h, pools, close1h, close4h,
                                   consumed, reeval)
-            if zone is not None:
-                out.append(zone)
-        return tuple(out)
+            if zone is None or zone.key in out:
+                continue
+            out[zone.key] = zone
+        return tuple(out.values())
 
     @staticmethod
     def _trend(scan) -> str:

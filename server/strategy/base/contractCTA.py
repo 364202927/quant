@@ -2,7 +2,8 @@ import math
 import time
 from dataclasses import dataclass
 from server.strategy.base.baseCTA import *
-from server.market import eMarketId, kMaxMarginUse, kMaxStopPct, kMinStopPct, kPm
+from server.market import (eMarketId, kLong, kMaxMarginUse, kMaxStopPct,
+                           kMinStopPct, kPm, kShort)
 from server.utils import ctaErr, evtReturn, kEvt_Market
 from server.utils.science import kMarginRatio
 
@@ -106,6 +107,19 @@ class contractCTA(baseCTA):
         self.blockReason = reason
         return None
 
+    def _openingBlocked(self) -> bool:
+        '账户级开仓闸门; 旧风险路径与新本金预算路径共用'
+        if self.isSleeping():
+            ctaErr(f'[{self.name()}] 连亏冷却中, 剩余 {self.sleepRemain / 60:.0f}min')
+            self._block(f'连亏冷却中, 剩余{self.sleepRemain / 60:.0f}min')
+            return True
+        allowed, reason = self.riskGate()
+        if not allowed:
+            ctaErr(f'[{self.name()}] 账户熔断拦截: {reason}')
+            self._block(f'账户熔断: {reason}')
+            return True
+        return False
+
     # ── 以损定仓 ──
     def calcSizing(self, plan: orderPlan, params: dict | None = None) -> dict | None:
         '单笔风险预算 / 止损距离 => 名义仓位; 不满足条件返回 None, 原因见 blockReason'
@@ -135,13 +149,8 @@ class contractCTA(baseCTA):
     def buildOrder(self, plan: orderPlan) -> dict | None:
         '下单参数包(仓位/杠杆/止损): 冷却与账户熔断在这里拦, 被拦返回 None(原因见 blockReason)'
         self.blockReason = ''
-        if self.isSleeping():
-            ctaErr(f'[{self.name()}] 连亏冷却中, 剩余 {self.sleepRemain / 60:.0f}min')
-            return self._block(f'连亏冷却中, 剩余{self.sleepRemain / 60:.0f}min')
-        allowed, reason = self.riskGate()
-        if not allowed:
-            ctaErr(f'[{self.name()}] 账户熔断拦截: {reason}')
-            return self._block(f'账户熔断: {reason}')
+        if self._openingBlocked():
+            return None
         params = self._riskParams(plan.style)
         sizing = self.calcSizing(plan, params)
         if sizing is None:
@@ -154,6 +163,34 @@ class contractCTA(baseCTA):
         order = self.buildOrder(plan)
         if order is None:
             return None
+        openFn = self.openLong if plan.side == kLong else self.openShort
+        openFn(order['symbol'], order['notional'], orderBook=-1,
+               lv=order['lv'], stopPrice=str(order['stopPrice']))
+        self.onOrderOpened()
+        return order
+
+    def openBySize(self, plan: orderPlan, notional: float, lv: int) -> dict | None:
+        '按外部已算好的名义/杠杆下单; 只保留账户闸门与 OMS 前置检查, 旧 calcSizing 不变'
+        self.blockReason = ''
+        if self._openingBlocked():
+            return None
+        if plan.entry <= 0 or plan.stop <= 0 or not math.isfinite(notional) or notional <= 0:
+            return self._block(f'下单参数异常 entry={plan.entry:.6g} stop={plan.stop:.6g} '
+                               f'notional={notional:.6g}')
+        if (plan.side == kLong and plan.stop >= plan.entry) or (
+                plan.side == kShort and plan.stop <= plan.entry):
+            return self._block('止损方向异常')
+        lv = int(lv)
+        if lv < 1:
+            return self._block('杠杆非法')
+        distPct = abs(plan.entry - plan.stop) / plan.entry
+        if not kMinStopPct <= distPct <= kMaxStopPct:
+            return self._block(f'止损距离{distPct:.3%}不在[{kMinStopPct:.3%},{kMaxStopPct:.3%}]')
+        if distPct * lv >= kMaxMarginUse:
+            return self._block(f'止损距离×杠杆越界: {distPct:.2%}×{lv} >= {kMaxMarginUse:.0%}')
+        order = {'symbol': self._symbol, 'side': plan.side, 'lv': lv,
+                 'stopPrice': plan.stop, 'notional': notional,
+                 'riskUnit': abs(plan.entry - plan.stop)}
         openFn = self.openLong if plan.side == kLong else self.openShort
         openFn(order['symbol'], order['notional'], orderBook=-1,
                lv=order['lv'], stopPrice=str(order['stopPrice']))
